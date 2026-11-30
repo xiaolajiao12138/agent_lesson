@@ -10,7 +10,7 @@ export const api = {
     { url: '/auth/login', data }, { withToken: false },
   ),
   me: (): Promise<User> => http.get<User>({ url: '/auth/me' }),
-  orders: (params: ListParams = {}): Promise<Page<Order>> => http.get<Page<Order>>({ url: '/orders', params }),
+  orders: (params: ListParams = {}): Promise<Page<Order>> => http.post<Page<Order>>({ url: '/oder/list', params }),
   order: (id: string): Promise<Order> => http.get<Order>({ url: `/orders/${idPath(id)}` }),
   answer: (data: ChatInput): Promise<ChatAnswer> => http.post<ChatAnswer>({ url: '/agent/answer', data, timeout: 90000 }),
   transfer: (data: TransferInput, key: string): Promise<Ticket> => http.post<Ticket>({

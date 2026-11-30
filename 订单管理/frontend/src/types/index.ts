@@ -7,7 +7,8 @@ export type OrderStatus = 'pending_payment' | 'paid' | 'shipped' | 'completed' |
 export interface OrderItem { sku: string; name: string; quantity: number; price_cents: number }
 export interface Order { id: string; order_no: string; customer_id: string; customer_name: string; phone: string; address: string; items: OrderItem[]; total_cents: number; status: OrderStatus; created_at: string; tracking_no: string | null }
 export interface Page<T> { items: T[]; total: number; page: number; page_size: number }
-export interface ListParams { q?: string; status?: string; page?: number; page_size?: number }
+// 订单查询使用 order；审批搜索继续使用 q，与各自后端接口保持一致。
+export interface ListParams { order?: string; q?: string; status?: string; page?: number; page_size?: number }
 export type ReviewStatus = 'pending_review' | 'approved' | 'rejected';
 export interface TicketEvent { actor: string; action: string; note: string; created_at: string }
 export interface Ticket { id: string; code: string; order_id: string | null; customer_id: string; customer_name: string; question: string; status: ReviewStatus; version: number; created_at: string; events: TicketEvent[] }

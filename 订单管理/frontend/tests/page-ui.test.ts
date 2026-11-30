@@ -1,0 +1,66 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import AppLayout from '../src/layouts/AppLayout.vue';
+import OrdersView from '../src/views/OrdersView.vue';
+import ApprovalsView from '../src/views/ApprovalsView.vue';
+import ChatView from '../src/views/ChatView.vue';
+
+const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), approvals: vi.fn(), review: vi.fn(), answer: vi.fn() }));
+vi.mock('../src/api', () => ({ api: backend }));
+vi.mock('../src/stores/auth', () => ({ auth: { user: { id: 'admin-1', name: '测试管理员', role: 'admin' } }, logout: vi.fn() }));
+vi.mock('../src/stores/notice', () => ({ notify: vi.fn(), showError: vi.fn() }));
+
+// 数据只供测试组件的接口边界使用，运行时仍访问真实后端。
+const order = { id: 'order-1', order_no: 'ORDER-001', customer_id: 'customer-1', customer_name: '测试客户', phone: '13800000000', address: '测试地址', items: [{ sku: 'sku-1', name: '测试商品', quantity: 1, price_cents: 900 }], total_cents: 900, status: 'paid', created_at: '2026-11-30T01:00:00Z', tracking_no: null };
+const ticket = { id: 'ticket-1', code: 'TICKET-001', order_id: null, customer_id: 'customer-1', customer_name: '测试客户', question: '核对订单', status: 'pending_review', version: 3, created_at: '2026-11-30T01:00:00Z', events: [] };
+const wrappers: VueWrapper[] = [];
+beforeEach(() => {
+  vi.clearAllMocks();
+  backend.orders.mockResolvedValue({ items: [order], total: 10, page: 1, page_size: 8 });
+  backend.order.mockResolvedValue(order);
+  backend.approvals.mockResolvedValue({ items: [ticket], total: 1, page: 1, page_size: 6 });
+  backend.review.mockResolvedValue({ ...ticket, status: 'approved' });
+  backend.answer.mockResolvedValue({ route: 'answer', message: '后端返回的订单答复' });
+});
+afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); });
+
+describe('迁移后的页面操作', () => {
+  it('订单搜索和翻页保留当前后端的 order 参数', async () => {
+    const wrapper = mount(OrdersView); wrappers.push(wrapper); await flushPromises();
+    expect(wrapper.text()).toContain('ORDER-001');
+    await wrapper.get('input[placeholder="订单号 / 客户姓名 / 商品名称"]').setValue('keyword');
+    await wrapper.get('form').trigger('submit'); await flushPromises();
+    expect(backend.orders).toHaveBeenLastCalledWith({ order: 'keyword', status: '', page: 1, page_size: 8 });
+    const next = wrapper.findAll('.n-pagination-item').find(button => button.text() === '2');
+    expect(next).toBeDefined(); await next!.trigger('click'); await flushPromises();
+    expect(backend.orders).toHaveBeenLastCalledWith({ order: 'keyword', status: '', page: 2, page_size: 8 });
+  });
+  it('审批弹窗提交选中的申请编号、版本和意见', async () => {
+    const wrapper = mount(ApprovalsView, { attachTo: document.body }); wrappers.push(wrapper); await flushPromises();
+    await wrapper.findAll('button').find(button => button.text() === '通过申请')!.trigger('click'); await flushPromises();
+    const note = document.querySelector<HTMLTextAreaElement>('textarea[placeholder="填写清晰的处理意见，供客户查看"]')!;
+    note.value = '核实完成'; note.dispatchEvent(new Event('input', { bubbles: true }));
+    const confirm = Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '确认通过')!;
+    confirm.click(); await flushPromises();
+    expect(backend.review).toHaveBeenCalledExactlyOnceWith('ticket-1', { decision: 'approved', note: '核实完成', version: 3 });
+  });
+  it('客服发送输入并显示后端答复', async () => {
+    const wrapper = mount(ChatView); wrappers.push(wrapper); await flushPromises();
+    await wrapper.get('textarea[aria-label="输入你的问题"]').setValue('订单什么时候发货');
+    await wrapper.get('form').trigger('submit'); await flushPromises();
+    expect(backend.answer).toHaveBeenCalledExactlyOnceWith({ message: '订单什么时候发货', history: [] });
+    expect(wrapper.text()).toContain('后端返回的订单答复');
+  });
+  it('展开导航后点击目标菜单可以收起侧栏', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }, { path: '/orders', component: { template: '<div />' } }, { path: '/chat', component: { template: '<div />' } }, { path: '/approvals', component: { template: '<div />' } }] });
+    await router.push('/orders');
+    const wrapper = mount(AppLayout, { global: { plugins: [router] } }); wrappers.push(wrapper); await flushPromises();
+    const toggle = wrapper.get('button[aria-label="展开菜单"]');
+    await toggle.trigger('click');
+    expect(toggle.attributes('aria-expanded')).toBe('true');
+    await wrapper.get('nav a[href="/chat"]').trigger('click'); await flushPromises();
+    expect(toggle.attributes('aria-expanded')).toBe('false');
+  });
+});

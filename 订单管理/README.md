@@ -2,6 +2,18 @@
 
 **前端页面已完成，所有业务请求统一通过 Axios 访问 Python 后端。后端业务接口留空，供你自行练习实现。**
 
+## 前端技术栈
+
+Vue 3 + TypeScript + Vite + Naive UI，路由使用 Vue Router，请求继续使用原来的 Axios 分层封装。
+
+- `frontend/src/App.vue`：中文语言、日期语言和全局组件配置。
+- `frontend/src/ui/theme.ts`：统一主题颜色与圆角。
+- `frontend/src/views/`：登录表单、客服转人工、订单表格与审批页面。
+- `frontend/src/components/Modal.vue`：统一弹窗，提交期间禁止关闭。
+- `frontend/src/stores/notice.ts`：Naive UI 消息提示，可从组件外调用。
+
+组件按需显式导入，不使用全量注册。订单列表保留当前后端路径 `/oder/list` 和查询参数 `order`；审批搜索参数仍为 `q`。
+
 ## 页面
 
 - 登录：使用后端创建的账号，身份和角色以登录接口返回为准。

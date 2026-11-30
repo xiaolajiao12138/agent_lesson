@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { NButton, NCard, NForm, NFormItem, NInput, NSelect } from 'naive-ui';
 import { api } from '../api';
 import { auth } from '../stores/auth';
 import { notify, showError } from '../stores/notice';
@@ -55,5 +56,73 @@ async function refreshTicket(message: Message) {
   catch (error) { showError(error); } finally { refreshing.value = ''; }
 }
 function resetChat() { ++conversationGeneration; messages.value = []; input.value = ''; busy.value = false; showTransfer.value = false; transferring.value = false; }
+
+const transferOrderOptions = computed(() => [{ label: '不关联具体订单', value: '' }, ...orders.value.map(order => ({ label: `${order.order_no} · ${order.items[0]?.name || ''}`, value: order.id }))]);
 </script>
-<template><div class="page-heading"><div><div class="eyebrow">CUSTOMER SERVICE</div><h1>智能客服<span class="heading-tag">订单与售后</span></h1><p>随时描述你的问题，复杂事项可转交人工处理。</p></div><button class="button secondary" @click="resetChat"><Icon name="plus" :size="17" />新对话</button></div><div class="chat-workspace"><section class="chat-panel"><header class="chat-panel-header"><div class="assistant-avatar"><Icon name="spark" :size="22" /></div><div><strong>订单服务助手</strong><small>回复由后端问答服务提供</small></div><span class="subtle-chip">AI ASSISTANT</span></header><div ref="scroller" class="message-list" aria-live="polite"><div v-if="messages.length === 0" class="chat-welcome"><div class="welcome-symbol"><Icon name="spark" :size="31" /></div><h2>你好，{{ auth.user?.name }}。</h2><p>关于订单、物流或售后，有什么可以帮你？</p><div class="suggestion-list"><button v-for="suggestion in suggestions" :key="suggestion" @click="send(suggestion)"><Icon :name="suggestion.includes('人工') ? 'headset' : suggestion.includes('退') ? 'clipboard' : 'truck'" :size="19" /><span>{{ suggestion }}</span><Icon name="plus" :size="15" /></button></div></div><div v-for="message in messages" :key="message.id" class="message" :class="message.role"><div class="message-avatar"><Icon v-if="message.role === 'assistant'" name="spark" :size="17" /><span v-else>{{ auth.user?.name.slice(0, 1) }}</span></div><div class="message-body"><small class="message-name">{{ message.role === 'assistant' ? '订单服务助手' : '我' }}</small><div class="message-bubble" :class="{ 'message-error': message.error }">{{ message.content }}</div><button v-if="message.route === 'transfer' && !message.ticket" class="button secondary transfer-button" @click="openTransfer(message)"><Icon name="headset" :size="17" />转人工客服</button><div v-if="message.ticket" class="ticket-card"><div class="ticket-card-title"><span><Icon name="clipboard" :size="18" />人工服务申请</span><StatusBadge :status="message.ticket.status" /></div><strong>{{ message.ticket.code }}</strong><p>{{ message.ticket.question }}</p><div v-if="message.ticket.status !== 'pending_review'" class="review-note">处理意见：{{ message.ticket.events.at(-1)?.note || '请等待客服进一步联系。' }}</div><div class="ticket-card-bottom"><small>{{ dateTime(message.ticket.created_at) }}</small><button :disabled="refreshing === message.ticket.id" @click="refreshTicket(message)"><Icon name="refresh" :size="14" />刷新进度</button></div></div></div></div><div v-if="busy" class="message assistant"><div class="message-avatar"><Icon name="spark" :size="17" /></div><div class="thinking"><span></span><span></span><span></span><small>正在处理你的问题</small></div></div></div><form class="chat-composer" @submit.prevent="send()"><textarea v-model="input" aria-label="输入你的问题" placeholder="输入订单问题，Enter 发送，Shift + Enter 换行…" maxlength="2000" rows="2" :disabled="busy" @keydown.enter.exact.prevent="send()"></textarea><div class="composer-footer"><small><Icon name="shield" :size="13" />请勿发送密码、验证码等敏感信息</small><button class="button primary" :disabled="busy || !input.trim()" type="submit"><Icon name="send" :size="16" />发送</button></div></form></section><aside class="service-aside"><div class="aside-card"><span class="eyebrow">SERVICE GUIDE</span><h3>服务就在身边</h3><div class="guide-item"><span><Icon name="box" :size="19" /></span><div><strong>订单咨询</strong><p>了解订单状态、商品与物流信息。</p></div></div><div class="guide-item"><span><Icon name="clipboard" :size="19" /></span><div><strong>售后申请</strong><p>描述问题并关联订单，方便客服核实。</p></div></div><div class="guide-item"><span><Icon name="headset" :size="19" /></span><div><strong>人工跟进</strong><p>复杂问题提交人工，随时刷新处理进度。</p></div></div></div><div class="aside-card human-card"><div class="human-icon"><Icon name="headset" :size="27" /></div><h3>需要进一步帮助？</h3><p>直接提交你的问题，<br>交由人工客服继续处理。</p><button class="button secondary" @click="openTransfer()">联系人工客服</button></div></aside></div><Modal v-if="showTransfer" title="提交人工服务申请" @close="!transferring && (showTransfer = false)"><form class="stack-form" @submit.prevent="transfer"><p class="form-hint">请描述需要处理的问题，关联订单可以帮助管理员更快核实。</p><label for="transfer-order">关联订单 <span class="muted">（可选）</span></label><select id="transfer-order" v-model="transferOrder"><option value="">不关联具体订单</option><option v-for="order in orders" :key="order.id" :value="order.id">{{ order.order_no }} · {{ order.items[0]?.name }}</option></select><label for="transfer-question">问题描述</label><textarea id="transfer-question" v-model="transferQuestion" required maxlength="2000" rows="5" placeholder="请详细描述需要客服处理的问题"></textarea><div class="modal-actions"><button type="button" class="button secondary" :disabled="transferring" @click="showTransfer = false">取消</button><button class="button primary" type="submit" :disabled="transferring || !transferQuestion.trim()">{{ transferring ? '正在提交…' : '提交申请' }}</button></div></form></Modal></template>
+
+<template>
+  <div class="page-heading">
+    <div><div class="eyebrow">CUSTOMER SERVICE</div><h1>智能客服<span class="heading-tag">订单与售后</span></h1><p>随时描述你的问题，复杂事项可转交人工处理。</p></div>
+    <NButton @click="resetChat"><template #icon><Icon name="plus" :size="17" /></template>新对话</NButton>
+  </div>
+  <div class="chat-workspace">
+    <section class="chat-panel">
+      <header class="chat-panel-header"><div class="assistant-avatar"><Icon name="spark" :size="22" /></div><div><strong>订单服务助手</strong><small>回复由后端问答服务提供</small></div><span class="subtle-chip">AI ASSISTANT</span></header>
+      <div ref="scroller" class="message-list" aria-live="polite">
+        <div v-if="messages.length === 0" class="chat-welcome">
+          <div class="welcome-symbol"><Icon name="spark" :size="31" /></div><h2>你好，{{ auth.user?.name }}。</h2><p>关于订单、物流或售后，有什么可以帮你？</p>
+          <div class="naive-suggestions">
+            <NButton v-for="suggestion in suggestions" :key="suggestion" @click="send(suggestion)"><template #icon><Icon :name="suggestion.includes('人工') ? 'headset' : suggestion.includes('退') ? 'clipboard' : 'truck'" :size="18" /></template>{{ suggestion }}</NButton>
+          </div>
+        </div>
+        <div v-for="message in messages" :key="message.id" class="message" :class="message.role">
+          <div class="message-avatar"><Icon v-if="message.role === 'assistant'" name="spark" :size="17" /><span v-else>{{ auth.user?.name.slice(0, 1) }}</span></div>
+          <div class="message-body">
+            <small class="message-name">{{ message.role === 'assistant' ? '订单服务助手' : '我' }}</small>
+            <div class="message-bubble" :class="{ 'message-error': message.error }">{{ message.content }}</div>
+            <NButton v-if="message.route === 'transfer' && !message.ticket" class="transfer-button" @click="openTransfer(message)"><template #icon><Icon name="headset" :size="17" /></template>转人工客服</NButton>
+            <NCard v-if="message.ticket" size="small" class="naive-chat-ticket">
+              <div class="ticket-card-title"><span><Icon name="clipboard" :size="18" />人工服务申请</span><StatusBadge :status="message.ticket.status" /></div>
+              <strong>{{ message.ticket.code }}</strong><p>{{ message.ticket.question }}</p>
+              <div v-if="message.ticket.status !== 'pending_review'" class="review-note">处理意见：{{ message.ticket.events.at(-1)?.note || '请等待客服进一步联系。' }}</div>
+              <div class="ticket-card-bottom"><small>{{ dateTime(message.ticket.created_at) }}</small><NButton text type="primary" :loading="refreshing === message.ticket.id" @click="refreshTicket(message)"><template #icon><Icon name="refresh" :size="14" /></template>刷新进度</NButton></div>
+            </NCard>
+          </div>
+        </div>
+        <div v-if="busy" class="message assistant"><div class="message-avatar"><Icon name="spark" :size="17" /></div><div class="thinking"><span></span><span></span><span></span><small>正在处理你的问题</small></div></div>
+      </div>
+      <NForm class="chat-composer" @submit.prevent="send()">
+        <NInput v-model:value="input" type="textarea" placeholder="输入订单问题，Enter 发送，Shift + Enter 换行…" :maxlength="2000" :autosize="{ minRows: 2, maxRows: 5 }" :disabled="busy" :input-props="{ 'aria-label': '输入你的问题' }" @keydown.enter.exact.prevent="send()" />
+        <div class="composer-footer"><small><Icon name="shield" :size="13" />请勿发送密码、验证码等敏感信息</small><NButton type="primary" :loading="busy" :disabled="busy || !input.trim()" attr-type="submit"><template #icon><Icon name="send" :size="16" /></template>发送</NButton></div>
+      </NForm>
+    </section>
+    <aside class="service-aside">
+      <NCard title="服务就在身边" class="naive-guide-card">
+        <div class="guide-item"><span><Icon name="box" :size="19" /></span><div><strong>订单咨询</strong><p>了解订单状态、商品与物流信息。</p></div></div>
+        <div class="guide-item"><span><Icon name="clipboard" :size="19" /></span><div><strong>售后申请</strong><p>描述问题并关联订单，方便客服核实。</p></div></div>
+        <div class="guide-item"><span><Icon name="headset" :size="19" /></span><div><strong>人工跟进</strong><p>复杂问题提交人工，随时刷新处理进度。</p></div></div>
+      </NCard>
+      <NCard title="需要进一步帮助？" class="naive-guide-card"><p>直接提交你的问题，交由人工客服继续处理。</p><NButton class="contact-human" @click="openTransfer()">联系人工客服</NButton></NCard>
+    </aside>
+  </div>
+  <Modal v-if="showTransfer" title="提交人工服务申请" :busy="transferring" @close="showTransfer = false">
+    <NForm :disabled="transferring" @submit.prevent="transfer">
+      <p class="form-hint transfer-hint">请描述需要处理的问题，关联订单可以帮助管理员更快核实。</p>
+      <NFormItem label="关联订单（可选）"><NSelect v-model:value="transferOrder" :options="transferOrderOptions" filterable aria-label="关联订单" /></NFormItem>
+      <NFormItem label="问题描述" required>
+        <NInput v-model:value="transferQuestion" type="textarea" :maxlength="2000" show-count :autosize="{ minRows: 5, maxRows: 8 }" placeholder="请详细描述需要客服处理的问题" :input-props="{ 'aria-label': '问题描述' }" />
+      </NFormItem>
+      <div class="modal-actions"><NButton :disabled="transferring" @click="showTransfer = false">取消</NButton><NButton type="primary" attr-type="submit" :loading="transferring" :disabled="transferring || !transferQuestion.trim()">提交申请</NButton></div>
+    </NForm>
+  </Modal>
+</template>
+
+<style scoped>
+.naive-suggestions { display: flex; flex-direction: column; gap: 10px; margin: 26px auto 0; max-width: 350px; }
+.naive-chat-ticket { margin-top: 12px; }
+.naive-chat-ticket p { margin: 10px 0; white-space: pre-wrap; }
+.naive-guide-card { margin-bottom: 16px; }
+.naive-guide-card p { line-height: 1.8; color: #7b879b; }
+.contact-human { margin-top: 16px; }
+.transfer-hint { margin-bottom: 20px; }
+</style>
