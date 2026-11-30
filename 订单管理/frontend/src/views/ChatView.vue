@@ -9,14 +9,15 @@ import Icon from '../components/Icon.vue';
 import Modal from '../components/Modal.vue';
 import StatusBadge from '../components/StatusBadge.vue';
 import { dateTime } from '../utils/format';
-interface Message { id: string; role: 'user' | 'assistant'; content: string; route?: ChatAnswer['route']; ticket?: Ticket; order_id?: string | null; question?: string; error?: boolean }
+interface Message { id: string; role: 'user' | 'assistant'; content: string; route?: ChatAnswer['route']; ticket?: Ticket; order_id?: string | null; question?: string; error?: boolean; errorText?: string; streaming?: boolean; progress?: string }
 const messages = ref<Message[]>([]), input = ref(''), busy = ref(false), scroller = ref<HTMLElement | null>(null);
 const orders = ref<Order[]>([]), showTransfer = ref(false), transferring = ref(false), refreshing = ref('');
 const transferQuestion = ref(''), transferOrder = ref(''), transferKey = ref(''), activeMessage = ref<Message | null>(null);
 const chatOwnerId = auth.user?.id;
 let conversationGeneration = 0, mounted = true;
+let answerController: AbortController | null = null;
 const isActive = (generation: number) => mounted && generation === conversationGeneration && auth.user?.id === chatOwnerId;
-onBeforeUnmount(() => { mounted = false; ++conversationGeneration; });
+onBeforeUnmount(() => { mounted = false; ++conversationGeneration; answerController?.abort(); });
 const suggestions = ['我的订单发货了吗？', '我想申请退换货', '需要人工客服协助'];
 async function scrollBottom() { await nextTick(); scroller.value?.scrollTo({ top: scroller.value.scrollHeight, behavior: 'smooth' }); }
 onMounted(async () => {
@@ -26,11 +27,31 @@ onMounted(async () => {
 async function send(value?: string) {
   const question = (value || input.value).trim(); if (!question || busy.value) return;
   const generation = conversationGeneration;
-  const history = messages.value.filter(item => !item.error).slice(-10).map(item => ({ role: item.role, content: item.content }));
+  const history = messages.value.filter(item => !item.error && !item.streaming).slice(-10).map(item => ({ role: item.role, content: item.content }));
   messages.value.push({ id: crypto.randomUUID(), role: 'user', content: question }); input.value = ''; busy.value = true; scrollBottom();
-  try { const answer = await api.answer({ message: question, history }); if (!isActive(generation)) return; messages.value.push({ id: crypto.randomUUID(), role: 'assistant', content: answer.message, route: answer.route, order_id: answer.order_id, question }); }
-  catch (error) { if (!isActive(generation)) return; messages.value.push({ id: crypto.randomUUID(), role: 'assistant', content: error instanceof Error ? error.message : '请求失败，请重试', error: true }); }
-  finally { if (isActive(generation)) { busy.value = false; scrollBottom(); } }
+  const controller = new AbortController(); answerController = controller;
+  const answerId = crypto.randomUUID();
+  messages.value.push({ id: answerId, role: 'assistant', content: '', question, streaming: true, progress: '正在连接客服' });
+  const answerCard = messages.value[messages.value.length - 1]!;
+  try {
+    const answer = await api.answerStream({ message: question, history }, event => {
+      if (!isActive(generation)) return;
+      if (event.type === 'delta') answerCard.content += event.content;
+      else answerCard.progress = event.message;
+      scrollBottom();
+    }, controller.signal);
+    if (!isActive(generation)) return;
+    Object.assign(answerCard, { content: answer.message, route: answer.route, order_id: answer.order_id, streaming: false });
+  } catch (error) {
+    if (!isActive(generation)) return;
+    Object.assign(answerCard, { streaming: false, error: true, errorText: error instanceof Error ? error.message : '请求失败，请重试' });
+  } finally {
+    if (answerController === controller) answerController = null;
+    if (isActive(generation)) { busy.value = false; scrollBottom(); }
+    else if (mounted && generation === conversationGeneration) {
+      messages.value = messages.value.filter(item => item.id !== answerId);
+    }
+  }
 }
 function openTransfer(message?: Message) {
   activeMessage.value = message || null;
@@ -55,7 +76,7 @@ async function refreshTicket(message: Message) {
   try { message.ticket = await api.ticket(message.ticket.id); notify('处理进度已更新'); }
   catch (error) { showError(error); } finally { refreshing.value = ''; }
 }
-function resetChat() { ++conversationGeneration; messages.value = []; input.value = ''; busy.value = false; showTransfer.value = false; transferring.value = false; }
+function resetChat() { ++conversationGeneration; answerController?.abort(); answerController = null; messages.value = []; input.value = ''; busy.value = false; showTransfer.value = false; transferring.value = false; }
 
 const transferOrderOptions = computed(() => [{ label: '不关联具体订单', value: '' }, ...orders.value.map(order => ({ label: `${order.order_no} · ${order.items[0]?.name || ''}`, value: order.id }))]);
 </script>
@@ -79,8 +100,14 @@ const transferOrderOptions = computed(() => [{ label: '不关联具体订单', v
           <div class="message-avatar"><Icon v-if="message.role === 'assistant'" name="spark" :size="17" /><span v-else>{{ auth.user?.name.slice(0, 1) }}</span></div>
           <div class="message-body">
             <small class="message-name">{{ message.role === 'assistant' ? '订单服务助手' : '我' }}</small>
-            <div class="message-bubble" :class="{ 'message-error': message.error }">{{ message.content }}</div>
-            <NButton v-if="message.route === 'transfer' && !message.ticket" class="transfer-button" @click="openTransfer(message)"><template #icon><Icon name="headset" :size="17" /></template>转人工客服</NButton>
+            <NCard v-if="message.role === 'assistant'" size="small" class="answer-card" :class="{ 'answer-card-error': message.error }" :aria-busy="message.streaming || false">
+              <template #header><div class="answer-card-heading"><span><Icon name="spark" :size="16" />订单答复</span><small>{{ message.streaming ? message.progress : message.error ? '回答未完成' : '回答完成' }}</small></div></template>
+              <div v-if="message.content" class="answer-content">{{ message.content }}<span v-if="message.streaming" class="stream-cursor" aria-hidden="true">▍</span></div>
+              <div v-else-if="message.streaming" class="answer-placeholder">正在整理回复，请稍候…</div>
+              <p v-if="message.error" class="stream-error" role="alert">{{ message.errorText }}</p>
+            </NCard>
+            <div v-else class="message-bubble">{{ message.content }}</div>
+            <NButton v-if="message.route === 'transfer' && !message.ticket && !message.streaming && !message.error" class="transfer-button" @click="openTransfer(message)"><template #icon><Icon name="headset" :size="17" /></template>转人工客服</NButton>
             <NCard v-if="message.ticket" size="small" class="naive-chat-ticket">
               <div class="ticket-card-title"><span><Icon name="clipboard" :size="18" />人工服务申请</span><StatusBadge :status="message.ticket.status" /></div>
               <strong>{{ message.ticket.code }}</strong><p>{{ message.ticket.question }}</p>
@@ -89,7 +116,6 @@ const transferOrderOptions = computed(() => [{ label: '不关联具体订单', v
             </NCard>
           </div>
         </div>
-        <div v-if="busy" class="message assistant"><div class="message-avatar"><Icon name="spark" :size="17" /></div><div class="thinking"><span></span><span></span><span></span><small>正在处理你的问题</small></div></div>
       </div>
       <NForm class="chat-composer" @submit.prevent="send()">
         <NInput v-model:value="input" type="textarea" placeholder="输入订单问题，Enter 发送，Shift + Enter 换行…" :maxlength="2000" :autosize="{ minRows: 2, maxRows: 5 }" :disabled="busy" :input-props="{ 'aria-label': '输入你的问题' }" @keydown.enter.exact.prevent="send()" />
@@ -118,6 +144,17 @@ const transferOrderOptions = computed(() => [{ label: '不关联具体订单', v
 </template>
 
 <style scoped>
+.answer-card { min-width: min(390px, 100%); border-radius: 12px; border-color: #e1e8f5; box-shadow: 0 4px 16px #263e6810; }
+.answer-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.answer-card-heading > span { display: flex; align-items: center; gap: 7px; color: #596fbb; font-size: .84rem; }
+.answer-card-heading small { color: #8995aa; font-size: .68rem; font-weight: 400; }
+.answer-content { color: #4e607b; font-size: .94rem; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
+.answer-placeholder { color: #8d9ab0; font-size: .82rem; }
+.stream-cursor { color: #7185d7; animation: cursor-blink 1s steps(2, start) infinite; }
+.answer-card-error { border-color: #efd1d6; }
+.stream-error { margin-top: 10px; color: #b95564; font-size: .82rem; }
+@keyframes cursor-blink { to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .stream-cursor { animation: none; } }
 .naive-suggestions { display: flex; flex-direction: column; gap: 10px; margin: 26px auto 0; max-width: 350px; }
 .naive-chat-ticket { margin-top: 12px; }
 .naive-chat-ticket p { margin: 10px 0; white-space: pre-wrap; }

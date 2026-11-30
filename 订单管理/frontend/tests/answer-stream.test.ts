@@ -1,0 +1,53 @@
+import { describe, expect, it } from 'vitest';
+import { consumeAnswerStream, type AnswerStreamEvent } from '../src/utils/answerStream';
+
+function streamOf(text: string, chunkSize = 1) {
+  const bytes = new TextEncoder().encode(text);
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < bytes.length; i += chunkSize) controller.enqueue(bytes.slice(i, i + chunkSize));
+      controller.close();
+    },
+  });
+}
+
+const event = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+
+describe('客服流式响应', () => {
+  it('中文跨网络分片时不乱码，并区分状态、正文和完成事件', async () => {
+    const received: AnswerStreamEvent[] = [];
+    const answer = { route: 'transfer', message: '你好，请转人工。', order_id: null };
+    const text = event('status', { message: '查询中' }) +
+      event('delta', { content: '你好，' }) + event('delta', { content: '请转人工。' }) +
+      event('done', answer);
+    const result = await consumeAnswerStream(streamOf(text.replace(/\n/g, '\r\n')), value => received.push(value));
+    expect(result).toEqual(answer);
+    expect(received).toEqual([
+      { type: 'status', message: '查询中' },
+      { type: 'delta', content: '你好，' },
+      { type: 'delta', content: '请转人工。' },
+    ]);
+  });
+
+  it('中途断开不会把部分文字当作完整回答', async () => {
+    await expect(consumeAnswerStream(
+      streamOf(event('delta', { content: '部分回答' })), () => {},
+    )).rejects.toThrow('回答连接已中断');
+  });
+
+  it('服务端错误事件直接显示明确错误', async () => {
+    await expect(consumeAnswerStream(
+      streamOf(event('error', { code: 502, message: '模型暂不可用' })), () => {},
+    )).rejects.toThrow('模型暂不可用');
+  });
+  it('异常事件数据给出可读错误', async () => {
+    await expect(consumeAnswerStream(
+      streamOf('event: delta\ndata: invalid-json\n\n'), () => {},
+    )).rejects.toThrow('回答数据格式异常');
+  });
+
+  it('新对话取消后停止读取旧响应', async () => {
+    const controller = new AbortController(); controller.abort();
+    await expect(consumeAnswerStream(streamOf(''), () => {}, controller.signal)).rejects.toThrow('请求已取消');
+  });
+});

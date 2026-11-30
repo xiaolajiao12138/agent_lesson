@@ -7,7 +7,7 @@ import OrdersView from '../src/views/OrdersView.vue';
 import ApprovalsView from '../src/views/ApprovalsView.vue';
 import ChatView from '../src/views/ChatView.vue';
 
-const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), approvals: vi.fn(), review: vi.fn(), answer: vi.fn() }));
+const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), approvals: vi.fn(), review: vi.fn(), answerStream: vi.fn() }));
 vi.mock('../src/api', () => ({ api: backend }));
 vi.mock('../src/stores/auth', () => ({ auth: { user: { id: 'admin-1', name: '测试管理员', role: 'admin' } }, logout: vi.fn() }));
 vi.mock('../src/stores/notice', () => ({ notify: vi.fn(), showError: vi.fn() }));
@@ -22,7 +22,7 @@ beforeEach(() => {
   backend.order.mockResolvedValue(order);
   backend.approvals.mockResolvedValue({ items: [ticket], total: 1, page: 1, page_size: 6 });
   backend.review.mockResolvedValue({ ...ticket, status: 'approved' });
-  backend.answer.mockResolvedValue({ route: 'answer', message: '后端返回的订单答复' });
+  backend.answerStream.mockResolvedValue({ route: 'answer', message: '后端返回的订单答复' });
 });
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); });
 
@@ -50,8 +50,28 @@ describe('迁移后的页面操作', () => {
     const wrapper = mount(ChatView); wrappers.push(wrapper); await flushPromises();
     await wrapper.get('textarea[aria-label="输入你的问题"]').setValue('订单什么时候发货');
     await wrapper.get('form').trigger('submit'); await flushPromises();
-    expect(backend.answer).toHaveBeenCalledExactlyOnceWith({ message: '订单什么时候发货', history: [] });
+    expect(backend.answerStream).toHaveBeenCalledExactlyOnceWith(
+      { message: '订单什么时候发货', history: [] }, expect.any(Function), expect.any(AbortSignal),
+    );
     expect(wrapper.text()).toContain('后端返回的订单答复');
+    expect(wrapper.get('.answer-card').attributes('aria-busy')).toBe('false');
+  });
+  it('卡片先显示增量内容，完整回答后才开放转人工', async () => {
+    let finish!: (value: unknown) => void;
+    backend.answerStream.mockImplementation((_payload, onEvent) => {
+      onEvent({ type: 'delta', content: '正在核实订单。' });
+      return new Promise(resolve => { finish = resolve; });
+    });
+    const wrapper = mount(ChatView); wrappers.push(wrapper); await flushPromises();
+    await wrapper.get('textarea[aria-label="输入你的问题"]').setValue('请帮我核实订单');
+    await wrapper.get('form').trigger('submit'); await flushPromises();
+    expect(wrapper.get('.answer-card').text()).toContain('正在核实订单。');
+    expect(wrapper.get('.answer-card').attributes('aria-busy')).toBe('true');
+    expect(wrapper.find('.transfer-button').exists()).toBe(false);
+    finish({ route: 'transfer', message: '订单需要人工核实。', order_id: null });
+    await flushPromises();
+    expect(wrapper.get('.answer-card').attributes('aria-busy')).toBe('false');
+    expect(wrapper.get('.transfer-button').text()).toBe('转人工客服');
   });
   it('展开导航后点击目标菜单可以收起侧栏', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }, { path: '/orders', component: { template: '<div />' } }, { path: '/chat', component: { template: '<div />' } }, { path: '/approvals', component: { template: '<div />' } }] });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { AxiosHeaders, type AxiosAdapter } from 'axios';
+import { AxiosError, AxiosHeaders, type AxiosAdapter } from 'axios';
 import { VAxios } from '../src/utils/http/axios/Axios';
+import { transform } from '../src/utils/http/axios/axiosTransform';
 
 const adapter: AxiosAdapter = async (config) => ({
   data: { code: 200, message: 'ok', data: { value: 7 } },
@@ -20,5 +21,20 @@ describe('参考 VAxios 的响应转换入口', () => {
     } });
     const response = await http.request<{ status: number }>({ url: '/test' }, { isReturnNativeResponse: true });
     expect(response.status).toBe(200);
+  });
+  it('流式接口开始前的 JSON 错误仍可读出后端错误信息', async () => {
+    const errorAdapter: AxiosAdapter = async config => {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ code: 503, message: '问答模型尚未配置', data: null })));
+          controller.close();
+        },
+      });
+      throw new AxiosError('Unavailable', 'ERR_BAD_RESPONSE', config, undefined, {
+        config, data: body, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(),
+      });
+    };
+    const http = new VAxios({ adapter: errorAdapter, transform });
+    await expect(http.post({ url: '/answer/stream' })).rejects.toThrow('问答模型尚未配置');
   });
 });

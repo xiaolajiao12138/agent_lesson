@@ -43,10 +43,23 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         values: dict[str, str] = {}
+
+        def merge(source: dict[str, str]) -> None:
+            # 兼容学习仓库 .env 的旧名称，并让较高优先级来源覆盖较低优先级来源。
+            aliases = {
+                "api_key": "OPENAI_API_KEY",
+                "base_url": "OPENAI_BASE_URL",
+                "mode": "OPENAI_MODEL_NAME",
+            }
+            values.update(source)
+            for old_name, new_name in aliases.items():
+                if old_name in source and new_name not in source:
+                    values[new_name] = source[old_name]
+
         for path in (PROJECT_DIR.parent / ".env", PROJECT_DIR / ".env", BACKEND_DIR / ".env"):
             if path.is_file():
-                values.update({key: value for key, value in dotenv_values(path).items() if value is not None})
-        values.update(os.environ)
+                merge({key: value for key, value in dotenv_values(path).items() if value is not None})
+        merge(dict(os.environ))
         defaults = cls()
         return cls(
             app_name=values.get("ORDER_APP_NAME", defaults.app_name),

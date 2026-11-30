@@ -27,9 +27,14 @@ export const transform: AxiosTransform = {
     if (body.code !== 200) throw new ApiError(body.message || '操作失败', body.code, body.request_id);
     return body.data;
   },
-  responseInterceptorsCatch(error) {
+  async responseInterceptorsCatch(error) {
     if (error instanceof ApiError) return error;
     if (axios.isAxiosError(error)) {
+      // 流式请求在开始前失败时，错误正文仍是 JSON，但 Axios 将其交为 ReadableStream。
+      if (error.response?.data && typeof error.response.data.getReader === 'function') {
+        try { error.response.data = await new Response(error.response.data).json(); }
+        catch { error.response.data = null; }
+      }
       if (error.response?.status === 401) {
         clearToken();
         if (typeof window !== 'undefined') window.dispatchEvent(new Event('app:unauthorized'));

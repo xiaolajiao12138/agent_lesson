@@ -32,7 +32,7 @@ describe('页面异步请求边界', () => {
   it('新对话忽略前一个会话的迟到模型回复', async () => {
     vi.stubGlobal('localStorage', memoryStorage());
     const pending = deferred<unknown>();
-    const page = loadScript('ChatView', ['messages', 'send', 'resetChat', 'busy'], { api: { answer: () => pending.promise } });
+    const page = loadScript('ChatView', ['messages', 'send', 'resetChat', 'busy'], { api: { answerStream: () => pending.promise } });
     const sending = page.send('旧会话问题');
     page.resetChat();
     pending.resolve({ route: 'answer', message: '旧会话回复' }); await sending;
@@ -44,7 +44,7 @@ describe('页面异步请求边界', () => {
     const storage = memoryStorage(); vi.stubGlobal('localStorage', storage);
     const pending = deferred<unknown>();
     const auth = reactive({ user: { id: 'alice' } });
-    const page = loadScript('ChatView', ['send', 'messages'], { auth, api: { answer: () => pending.promise } });
+    const page = loadScript('ChatView', ['send', 'messages'], { auth, api: { answerStream: () => pending.promise } });
     const sending = page.send('Alice 的问题');
     auth.user = { id: 'bob' };
     pending.resolve({ route: 'answer', message: 'Alice 的回复' }); await sending;

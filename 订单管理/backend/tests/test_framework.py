@@ -6,11 +6,12 @@ from fastapi.testclient import TestClient
 from app.main import create_app
 
 
-def test_business_routes_are_left_empty():
-    """文档可以访问，但没有预先实现用户准备练习的业务接口。"""
+def test_business_routes_are_registered():
+    """已有业务路由应出现在接口文档中。"""
     with TestClient(create_app()) as client:
         schema = client.get("/openapi.json").json()
-        assert schema["paths"] == {}
+        assert "/api/agent/answer" in schema["paths"]
+        assert "/api/auth/login" in schema["paths"]
         assert client.get("/docs").status_code == 200
 
 

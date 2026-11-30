@@ -2,6 +2,7 @@
  * 成功响应约定：{ code: 200, message: string, data: T }。
  */
 import { http } from '../utils/http/axios';
+import { consumeAnswerStream, type AnswerStreamEvent } from '../utils/answerStream';
 import type { ChatAnswer, ChatInput, ListParams, LoginInput, LoginResult, Order, Page, ReviewInput, Ticket, TransferInput, User } from '../types';
 const idPath = (id: string) => encodeURIComponent(id);
 
@@ -13,6 +14,13 @@ export const api = {
   orders: (params: ListParams = {}): Promise<Page<Order>> => http.post<Page<Order>>({ url: '/oder/list', params }),
   order: (id: string): Promise<Order> => http.get<Order>({ url: `/orders/${idPath(id)}` }),
   answer: (data: ChatInput): Promise<ChatAnswer> => http.post<ChatAnswer>({ url: '/agent/answer', data, timeout: 90000 }),
+  answerStream: async (data: ChatInput, onEvent: (event: AnswerStreamEvent) => void, signal?: AbortSignal): Promise<ChatAnswer> => {
+    const stream = await http.post<ReadableStream<Uint8Array>>(
+      { url: '/agent/answer/stream', data, adapter: 'fetch', responseType: 'stream', timeout: 90000, signal },
+      { isTransformResponse: false },
+    );
+    return consumeAnswerStream(stream, onEvent, signal);
+  },
   transfer: (data: TransferInput, key: string): Promise<Ticket> => http.post<Ticket>({
     url: '/tickets', data, headers: { 'Idempotency-Key': key },
   }),

@@ -24,7 +24,7 @@ export class VAxios {
       const hook = this.options.transform?.transformRequestData;
       return (hook ? hook(response, opt) : response.data) as T;
     } catch (error) {
-      const normalized = this.options.transform?.responseInterceptorsCatch?.(error) || error;
+      const normalized = await this.options.transform?.responseInterceptorsCatch?.(error) || error;
       if (opt.isShowErrorMessage && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('app:api-error', { detail: normalized instanceof Error ? normalized.message : '请求失败' }));
       }

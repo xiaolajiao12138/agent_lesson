@@ -47,7 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 username="customer",
                                 password="123456",
                                 name="测试客户小李",
-                                role="custormer",
+                                role="customer",
                                 tenant_id="shop_01",
                             ),
                             User(
@@ -60,6 +60,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             ),
                         ]
                     )
+                elif exists.role == "custormer":
+                    # 修复早期演示账号的拼写，避免登录响应的角色校验失败。
+                    exists.role = "customer"
         # 客户端初始化不会产生模型请求。配置不齐全时保持 None，业务接口自行处理。
         client = create_async_openai_client(settings) if settings.model_configured else None
         app.state.llm_client = client
@@ -118,6 +121,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return response
 
-    # 空路由不产生业务接口；你实现接口后在 api/router.py 注册即可。
+    # 业务路由统一在 api/router.py 注册。
     app.include_router(router, prefix="/api")
     return app

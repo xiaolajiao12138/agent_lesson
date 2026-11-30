@@ -10,7 +10,7 @@ export interface AxiosTransform {
   beforeRequestHook?: (config: AxiosRequestConfig, options: RequestOptions) => AxiosRequestConfig;
   requestInterceptors?: (config: InternalAxiosRequestConfig, options: RequestOptions) => InternalAxiosRequestConfig;
   transformRequestData?: (response: AxiosResponse, options: RequestOptions) => unknown;
-  responseInterceptorsCatch?: (error: unknown) => Error;
+  responseInterceptorsCatch?: (error: unknown) => Error | Promise<Error>;
 }
 export interface CreateAxiosOptions extends AxiosRequestConfig {
   requestOptions?: RequestOptions;
