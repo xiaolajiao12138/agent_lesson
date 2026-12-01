@@ -7,7 +7,10 @@ from .routes.auth import auth_router
 from .routes.order import order_router
 
 router = APIRouter()
-router.include_router(agent_router)
-router.include_router(ticket_router)
-router.include_router(auth_router)
-router.include_router(order_router)
+# routerlist:list = [agent_router,ticket_router,auth_router,order_router]
+for sub_route in (agent_router, ticket_router, auth_router, order_router):
+    router.include_router(sub_route)
+# router.include_router(agent_router)
+# router.include_router(ticket_router)
+# router.include_router(auth_router)
+# router.include_router(order_router)
