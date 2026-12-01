@@ -28,12 +28,12 @@ const q = ref(""),
   loading = ref(false),
   errorText = ref(""),
   selected = ref<Order | null>(null);
-// const totalAmount = computed(() =>
-//   result.value.items.reduce((sum, item) => sum + item.total_cents, 0),
-// );
-// const paidCount = computed(
-//   () => result.value.items.filter((item) => item.status === "paid").length,
-// );
+const totalAmount = computed(() =>
+  result.value.items.reduce((sum, item) => sum + item.total_cents, 0),
+);
+const paidCount = computed(
+  () => result.value.items.filter((item) => item.status === "paid").length,
+);
 let generation = 0;
 async function load(page = 1) {
   loading.value = true;
