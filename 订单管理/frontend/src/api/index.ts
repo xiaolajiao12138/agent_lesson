@@ -1,19 +1,36 @@
 /** 页面只通过 Axios 请求真实后端。业务接口由你在 Python 中实现。
  * 成功响应约定：{ code: 200, message: string, data: T }。
  */
-import { http } from '../utils/http/axios';
-import { consumeAnswerStream, type AnswerStreamEvent } from '../utils/answerStream';
-import type { ChatAnswer, ChatInput, ListParams, LoginInput, LoginResult, Order, Page, ReviewInput, Ticket, TransferInput, User } from '../types';
+import { http } from "../utils/http/axios";
+import { consumeAnswerStream, type AnswerStreamEvent } from "../utils/answerStream";
+import type {
+  ChatAnswer,
+  ChatInput,
+  ListParams,
+  LoginInput,
+  LoginResult,
+  Order,
+  Page,
+  ReviewInput,
+  Ticket,
+  TransferInput,
+  User,
+} from "../types";
 const idPath = (id: string) => encodeURIComponent(id);
 
 export const api = {
-  login: (data: LoginInput): Promise<LoginResult> => http.post<LoginResult>(
-    { url: '/auth/login', data }, { withToken: false },
-  ),
-  me: (): Promise<User> => http.get<User>({ url: '/auth/me' }),
-  orders: (params: ListParams = {}): Promise<Page<Order>> => http.post<Page<Order>>({ url: '/oder/list', params }),
-  order: (id: string): Promise<Order> => http.get<Order>({ url: `/orders/${idPath(id)}` }),
-  answer: (data: ChatInput): Promise<ChatAnswer> => http.post<ChatAnswer>({ url: '/agent/answer', data, timeout: 90000 }),
+  login: (data: LoginInput): Promise<LoginResult> =>
+    http.post<LoginResult>({ url: "/auth/login", data }, { withToken: false }),
+  me: (): Promise<User> => http.get<User>({ url: "/auth/me" }),
+  orders: (params: ListParams = {}): Promise<Page<Order>> =>
+    http.post<Page<Order>>({
+      url: "/order/list",
+      data: params,
+    }),
+  order: (id: string): Promise<Order> =>
+    http.get<Order>({ url: `/orders/${idPath(id)}` }),
+  answer: (data: ChatInput): Promise<ChatAnswer> =>
+    http.post<ChatAnswer>({ url: "/agent/answer", data, timeout: 90000 }),
   answerStream: async (data: ChatInput, onEvent: (event: AnswerStreamEvent) => void, signal?: AbortSignal): Promise<ChatAnswer> => {
     const stream = await http.post<ReadableStream<Uint8Array>>(
       { url: '/agent/answer/stream', data, adapter: 'fetch', responseType: 'stream', timeout: 90000, signal },
@@ -21,10 +38,16 @@ export const api = {
     );
     return consumeAnswerStream(stream, onEvent, signal);
   },
-  transfer: (data: TransferInput, key: string): Promise<Ticket> => http.post<Ticket>({
-    url: '/tickets', data, headers: { 'Idempotency-Key': key },
-  }),
-  ticket: (id: string): Promise<Ticket> => http.get<Ticket>({ url: `/tickets/${idPath(id)}` }),
-  approvals: (params: ListParams = {}): Promise<Page<Ticket>> => http.get<Page<Ticket>>({ url: '/approvals', params }),
-  review: (id: string, data: ReviewInput): Promise<Ticket> => http.post<Ticket>({ url: `/tickets/${idPath(id)}/review`, data }),
+  transfer: (data: TransferInput, key: string): Promise<Ticket> =>
+    http.post<Ticket>({
+      url: "/tickets",
+      data,
+      headers: { "Idempotency-Key": key },
+    }),
+  ticket: (id: string): Promise<Ticket> =>
+    http.get<Ticket>({ url: `/tickets/${idPath(id)}` }),
+  approvals: (params: ListParams = {}): Promise<Page<Ticket>> =>
+    http.get<Page<Ticket>>({ url: "/approvals", params }),
+  review: (id: string, data: ReviewInput): Promise<Ticket> =>
+    http.post<Ticket>({ url: `/tickets/${idPath(id)}/review`, data }),
 };

@@ -1,15 +1,56 @@
-from fastapi import APIRouter
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func, select
 
 from ...db import Database
 from ...models.order import Order
+from ...models.user import User
 from ...schemas.base import ApiResponse
 from ...schemas.order import OrderInput, OrderResult
+from .auth import get_current_user
 
 order_router = APIRouter(prefix="/order", tags=["订单列表"])
 
 
 @order_router.post("/list", response_model=ApiResponse[OrderResult])
-def oderlist(payload: OrderInput, session: Database) -> ApiResponse[OrderResult]:
-    order = session.scalars(select(payload.order).where(Order.order == payload.order)).one_or_none()
-    return ApiResponse(data=order)
+def orderlist(
+    payload: OrderInput,
+    session: Database,
+    current_user: User = Depends(get_current_user),
+) -> ApiResponse[OrderResult]:
+    """通过 Token 确定当前账号，再按可选的订单号和状态筛选、分页。"""
+    if payload.page < 1:
+        raise HTTPException(status_code=422, detail="页码必须大于等于1")
+    if not 1 <= payload.page_size <= 100:
+        raise HTTPException(status_code=422, detail="每页数量必须在1-100之间")
+    offset = (payload.page - 1) * payload.page_size
+    order_no = payload.order.strip()
+    status_no = payload.status.strip()
+    query = select(Order).filter_by(username=current_user.username)
+    if order_no:
+        query = query.filter_by(order=order_no)
+    if status_no:
+        query = query.filter_by(status=status_no)
+    # 把之前的按账号，订单号，状态筛选的查询作为子查询，func.count()统计这份查询有多少条数据session.scalar()执行SQL，取出统计数字
+    total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
+    orders = session.scalars(
+        query.order_by(Order.id.asc()).offset(offset).limit(payload.page_size)
+    ).all()
+    records = [
+        {
+            "id": order.id,
+            "order": order.order,
+            "username": order.username,
+            "role": order.role,
+            "money": order.money,
+            "status": order.status,
+        }
+        for order in orders
+    ]
+    return ApiResponse[OrderResult](
+        data=OrderResult(
+            item=records,
+            total=total,
+            page=payload.page,
+            page_size=payload.page_size,
+        )
+    )
