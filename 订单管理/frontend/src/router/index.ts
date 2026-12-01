@@ -9,7 +9,7 @@ const router = createRouter({
       { path: '', redirect: '/chat' },
       { path: 'chat', name: 'chat', component: () => import('../views/ChatView.vue'), meta: { title: '智能客服', roles: ['customer', 'admin'] } },
       { path: 'orders', name: 'orders', component: () => import('../views/OrdersView.vue'), meta: { title: '订单查询', roles: ['admin'] } },
-      { path: 'approvals', name: 'approvals', component: () => import('../views/ApprovalsView.vue'), meta: { title: '审批中心', roles: ['admin'] } },
+      { path: 'approvals', name: 'approvals', component: () => import('../views/ApprovalsView.vue'), meta: { title: '审批中心', roles: ['customer', 'admin'] } },
     ] },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],

@@ -19,14 +19,14 @@ const reply = (config: InternalAxiosRequestConfig, data: unknown) => ({ config, 
 describe('业务请求统一发送给真实后端', () => {
   it('订单列表走 Axios，并保留查询参数和登录 Token', async () => {
     const received: InternalAxiosRequestConfig[] = [];
-    const adapter: AxiosAdapter = async config => { received.push(config); return reply(config, { items: [], total: 0, page: 1, page_size: 8 }); };
+    const adapter: AxiosAdapter = async config => { received.push(config); return reply(config, { item: [], total: 0, page: 1, page_size: 8 }); };
     http.getAxios().defaults.adapter = adapter;
     const result = await api.orders({ order: 'order-number', page: 1, page_size: 8 });
     expect(received).toHaveLength(1);
-    expect(received[0]?.url).toBe('/oder/list');
+    expect(received[0]?.url).toBe('/order/list');
     expect(received[0]?.headers.get('Authorization')).toBe('Bearer server-issued-token');
-    expect(received[0]?.params.order).toBe('order-number');
-    expect(result.items).toEqual([]);
+    expect(JSON.parse(received[0]?.data).order).toBe('order-number');
+    expect(result.item).toEqual([]);
   });
   it('登录结果由后端返回，登录请求不携带旧 Token', async () => {
     const received: InternalAxiosRequestConfig[] = [];

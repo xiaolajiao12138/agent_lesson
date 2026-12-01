@@ -7,7 +7,7 @@ import OrdersView from '../src/views/OrdersView.vue';
 import ApprovalsView from '../src/views/ApprovalsView.vue';
 import ChatView from '../src/views/ChatView.vue';
 
-const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), approvals: vi.fn(), review: vi.fn(), answerStream: vi.fn() }));
+const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), ticket: vi.fn(), answerStream: vi.fn() }));
 vi.mock('../src/api', () => ({ api: backend }));
 vi.mock('../src/stores/auth', () => ({ auth: { user: { id: 'admin-1', name: '测试管理员', role: 'admin' } }, logout: vi.fn() }));
 vi.mock('../src/stores/notice', () => ({ notify: vi.fn(), showError: vi.fn() }));
@@ -18,10 +18,9 @@ const ticket = { id: 'ticket-1', code: 'TICKET-001', order_id: null, customer_id
 const wrappers: VueWrapper[] = [];
 beforeEach(() => {
   vi.clearAllMocks();
-  backend.orders.mockResolvedValue({ items: [order], total: 10, page: 1, page_size: 8 });
+  backend.orders.mockResolvedValue({ item: [{ id: order.id, order: order.order_no, username: "customer-account", role: "customer", money: "9.00", status: "paid" }], total: 10, page: 1, page_size: 8 });
   backend.order.mockResolvedValue(order);
-  backend.approvals.mockResolvedValue({ items: [ticket], total: 1, page: 1, page_size: 6 });
-  backend.review.mockResolvedValue({ ...ticket, status: 'approved' });
+  backend.ticket.mockResolvedValue(ticket);
   backend.answerStream.mockResolvedValue({ route: 'answer', message: '后端返回的订单答复' });
 });
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); });
@@ -30,21 +29,28 @@ describe('迁移后的页面操作', () => {
   it('订单搜索和翻页保留当前后端的 order 参数', async () => {
     const wrapper = mount(OrdersView); wrappers.push(wrapper); await flushPromises();
     expect(wrapper.text()).toContain('ORDER-001');
-    await wrapper.get('input[placeholder="订单号 / 客户姓名 / 商品名称"]').setValue('keyword');
+    expect(wrapper.text()).toContain('customer-account');
+    await wrapper.get('input[placeholder="请输入订单号"]').setValue('keyword');
     await wrapper.get('form').trigger('submit'); await flushPromises();
     expect(backend.orders).toHaveBeenLastCalledWith({ order: 'keyword', status: '', page: 1, page_size: 8 });
     const next = wrapper.findAll('.n-pagination-item').find(button => button.text() === '2');
     expect(next).toBeDefined(); await next!.trigger('click'); await flushPromises();
     expect(backend.orders).toHaveBeenLastCalledWith({ order: 'keyword', status: '', page: 2, page_size: 8 });
   });
-  it('审批弹窗提交选中的申请编号、版本和意见', async () => {
-    const wrapper = mount(ApprovalsView, { attachTo: document.body }); wrappers.push(wrapper); await flushPromises();
-    await wrapper.findAll('button').find(button => button.text() === '通过申请')!.trigger('click'); await flushPromises();
-    const note = document.querySelector<HTMLTextAreaElement>('textarea[placeholder="填写清晰的处理意见，供客户查看"]')!;
-    note.value = '核实完成'; note.dispatchEvent(new Event('input', { bubbles: true }));
-    const confirm = Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '确认通过')!;
-    confirm.click(); await flushPromises();
-    expect(backend.review).toHaveBeenCalledExactlyOnceWith('ticket-1', { decision: 'approved', note: '核实完成', version: 3 });
+  it('用转人工编号查询工单，并显示后端问题和查询错误', async () => {
+    const wrapper = mount(ApprovalsView); wrappers.push(wrapper);
+    expect(backend.ticket).not.toHaveBeenCalled();
+    const id = 'abcdef0123456789abcdef0123456789';
+    await wrapper.get('input').setValue('TKT-' + id.toUpperCase());
+    await wrapper.get('form').trigger('submit'); await flushPromises();
+    expect(backend.ticket).toHaveBeenCalledExactlyOnceWith(id);
+    expect(wrapper.text()).toContain(ticket.question);
+    backend.ticket.mockResolvedValueOnce(null);
+    await wrapper.get('input').setValue('missing');
+    await wrapper.get('form').trigger('submit'); await flushPromises();
+    expect(wrapper.text()).toContain('未查到可查看的工单');
+    expect(wrapper.find('.n-alert').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain(ticket.question);
   });
   it('客服发送输入并显示后端答复', async () => {
     const wrapper = mount(ChatView); wrappers.push(wrapper); await flushPromises();

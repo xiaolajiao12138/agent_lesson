@@ -11,6 +11,7 @@ import type {
   LoginResult,
   Order,
   Page,
+  OrderListPage,
   ReviewInput,
   Ticket,
   TransferInput,
@@ -22,8 +23,8 @@ export const api = {
   login: (data: LoginInput): Promise<LoginResult> =>
     http.post<LoginResult>({ url: "/auth/login", data }, { withToken: false }),
   me: (): Promise<User> => http.get<User>({ url: "/auth/me" }),
-  orders: (params: ListParams = {}): Promise<Page<Order>> =>
-    http.post<Page<Order>>({
+  orders: (params: ListParams = {}): Promise<OrderListPage> =>
+    http.post<OrderListPage>({
       url: "/order/list",
       data: params,
     }),
@@ -44,8 +45,8 @@ export const api = {
       data,
       headers: { "Idempotency-Key": key },
     }),
-  ticket: (id: string): Promise<Ticket> =>
-    http.get<Ticket>({ url: `/tickets/${idPath(id)}` }),
+  ticket: (id: string): Promise<Ticket | null> =>
+    http.get<Ticket | null>({ url: `/tickets/${idPath(id)}` }),
   approvals: (params: ListParams = {}): Promise<Page<Ticket>> =>
     http.get<Page<Ticket>>({ url: "/approvals", params }),
   review: (id: string, data: ReviewInput): Promise<Ticket> =>

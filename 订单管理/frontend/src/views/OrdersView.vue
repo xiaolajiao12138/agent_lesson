@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from "vue";
 import { api } from "../api";
-import type { Order, Page } from "../types";
-import { dateTime, money, orderLabels } from "../utils/format";
-import { showError } from "../stores/notice";
+import type { OrderListPage, OrderListRow } from "../types";
+import { money, orderLabels } from "../utils/format";
 import {
   NAlert,
   NButton,
   NCard,
   NDataTable,
+  NDescriptions,
+  NDescriptionsItem,
   NEmpty,
   NForm,
   NInput,
@@ -21,21 +22,30 @@ import type { DataTableColumns } from "naive-ui";
 import Icon from "../components/Icon.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import Modal from "../components/Modal.vue";
-import OrderDetail from "../components/OrderDetail.vue";
-const result = ref<Page<Order>>({ items: [], total: 0, page: 1, page_size: 8 });
+const result = ref<OrderListPage>({ item: [], total: 0, page: 1, page_size: 8 });
 const q = ref(""),
   status = ref(""),
   loading = ref(false),
   errorText = ref(""),
-  selected = ref<Order | null>(null);
+  selected = ref<OrderListRow | null>(null);
 const totalAmount = computed(() =>
-  result.value.items.reduce((sum, item) => sum + item.total_cents, 0),
+  {
+    let total = 0;
+    for (const row of result.value.item) {
+      const amount = row.money.trim();
+      if (!/^-?\d+(\.\d{1,2})?$/.test(amount)) return null;
+      total += Math.round(Number(amount) * 100);
+      if (!Number.isSafeInteger(total)) return null;
+    }
+    return total;
+  },
 );
 const paidCount = computed(
-  () => result.value.items.filter((item) => item.status === "paid").length,
+  () => result.value.item.filter((item) => ["paid", "待发货"].includes(item.status)).length,
 );
 let generation = 0;
 async function load(page = 1) {
+  const current = ++generation;
   loading.value = true;
   errorText.value = "";
   try {
@@ -45,26 +55,14 @@ async function load(page = 1) {
       page,
       page_size: 8,
     });
-    console.log(data);
-    result.value = data;
-    loading.value = false;
+    if (current === generation) result.value = data;
   } catch (error) {
+    if (current === generation) {
+      errorText.value = error instanceof Error ? error.message : "加载失败";
+    }
   } finally {
+    if (current === generation) loading.value = false;
   }
-}
-let detailGeneration = 0;
-async function openDetail(id: string) {
-  const generation = ++detailGeneration;
-  try {
-    const data = await api.order(id);
-    if (generation === detailGeneration) selected.value = data;
-  } catch (error) {
-    if (generation === detailGeneration) showError(error);
-  }
-}
-function closeDetail() {
-  ++detailGeneration;
-  selected.value = null;
 }
 onMounted(() => load());
 
@@ -73,61 +71,19 @@ const statusOptions = computed(() => [
   { label: "全部订单状态", value: "" },
   ...Object.entries(orderLabels).map(([value, label]) => ({ label, value })),
 ]);
-const columns: DataTableColumns<Order> = [
-  {
-    title: "订单 / 商品",
-    key: "order_no",
-    minWidth: 220,
-    render: (row) =>
-      h("div", { class: "order-cell" }, [
-        h("div", [
-          h("strong", row.order_no),
-          h(
-            "small",
-            `${row.items[0]?.name || "暂无商品"}${row.items.length > 1 ? ` 等 ${row.items.length} 件商品` : ""}`,
-          ),
-        ]),
-      ]),
-  },
-  {
-    title: "客户",
-    key: "customer_name",
-    minWidth: 140,
-    render: (row) =>
-      h("div", { class: "customer-cell" }, [
-        h("strong", row.customer_name),
-        h("small", row.phone),
-      ]),
-  },
-  {
-    title: "订单金额",
-    key: "total_cents",
-    width: 130,
-    render: (row) => money(row.total_cents),
-  },
-  {
-    title: "订单状态",
-    key: "status",
-    width: 115,
-    render: (row) => h(StatusBadge, { status: row.status }),
-  },
-  {
-    title: "创建时间",
-    key: "created_at",
-    width: 170,
-    render: (row) => dateTime(row.created_at),
-  },
+const columns: DataTableColumns<OrderListRow> = [
+  { title: "订单号", key: "order" },
+  { title: "客户账号", key: "username" },
+  { title: "订单金额", key: "money" },
+  { title: "订单状态", key: "status", render: (row) => h(StatusBadge, { status: row.status }) },
   {
     title: "操作",
     key: "actions",
-    width: 100,
-    align: "right",
-    render: (row) =>
-      h(
-        NButton,
-        { text: true, type: "primary", onClick: () => openDetail(row.id) },
-        { default: () => "查看详情" },
-      ),
+    render: (row) => h(
+      NButton,
+      { text: true, type: "primary", onClick: () => { selected.value = row; } },
+      { default: () => "查看详情" },
+    ),
   },
 ];
 function resetFilters() {
@@ -142,7 +98,7 @@ function resetFilters() {
     <div>
       <div class="eyebrow">ORDER MANAGEMENT</div>
       <h1>订单查询</h1>
-      <p>查找订单、核对商品信息，跟进每一笔订单的状态。</p>
+      <p>按订单号和状态查询订单。</p>
     </div>
     <NButton :loading="loading" @click="load(result.page)"
       ><template #icon><Icon name="refresh" :size="17" /></template
@@ -162,7 +118,7 @@ function resetFilters() {
     >
     <NCard
       ><NStatistic label="本页订单金额">{{
-        money(totalAmount)
+        totalAmount === null ? "—" : money(totalAmount)
       }}</NStatistic></NCard
     >
   </div>
@@ -174,7 +130,7 @@ function resetFilters() {
       <NInput
         v-model:value="q"
         clearable
-        placeholder="订单号 / 客户姓名 / 商品名称"
+        placeholder="请输入订单号"
         :input-props="{ 'aria-label': '搜索订单' }"
         class="order-search"
       >
@@ -207,7 +163,7 @@ function resetFilters() {
     <NDataTable
       v-else
       :columns="columns"
-      :data="result.items"
+      :data="result.item"
       :loading="loading"
       :row-key="(row) => row.id"
       :bordered="false"
@@ -234,9 +190,14 @@ function resetFilters() {
       :size="15"
     />订单查询用于核对信息，服务申请请前往审批中心处理。
   </div>
-  <Modal v-if="selected" title="订单详情" wide @close="closeDetail"
-    ><OrderDetail :order="selected"
-  /></Modal>
+  <Modal v-if="selected" title="订单详情" @close="selected = null">
+    <NDescriptions bordered :column="1">
+      <NDescriptionsItem label="订单号">{{ selected.order }}</NDescriptionsItem>
+      <NDescriptionsItem label="客户账号">{{ selected.username }}</NDescriptionsItem>
+      <NDescriptionsItem label="订单金额">{{ selected.money }}</NDescriptionsItem>
+      <NDescriptionsItem label="订单状态"><StatusBadge :status="selected.status" /></NDescriptionsItem>
+    </NDescriptions>
+  </Modal>
 </template>
 
 <style scoped>

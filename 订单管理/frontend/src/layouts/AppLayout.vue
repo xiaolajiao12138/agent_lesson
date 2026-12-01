@@ -11,7 +11,7 @@ const mobileOpen = ref(false);
 const menus = computed<MenuOption[]>(() => [
   { path: '/chat', title: '智能客服', icon: 'chat', show: true },
   { path: '/orders', title: '订单查询', icon: 'box', show: auth.user?.role === 'admin' },
-  { path: '/approvals', title: '审批中心', icon: 'clipboard', show: auth.user?.role === 'admin' },
+  { path: '/approvals', title: '审批中心', icon: 'clipboard', show: true },
 ].filter(item => item.show).map(item => ({
   key: item.path,
   label: () => h(RouterLink, { to: item.path, onClick: () => { mobileOpen.value = false; } }, { default: () => item.title }),

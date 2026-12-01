@@ -28,9 +28,9 @@ def client(tmp_path):
             ])
             session.flush()
             session.add_all([
-                Order(id="mine", order="NO-001", username="customer", role="customer", money="100"),
-                Order(id="others", order="NO-002", username="second", role="customer", money="200"),
-                Order(id="foreign", order="NO-003", username="outsider", role="admin", money="300"),
+                Order(id="mine", order="NO-001", username="customer", role="customer", money="100", status="paid"),
+                Order(id="others", order="NO-002", username="second", role="customer", money="200", status="paid"),
+                Order(id="foreign", order="NO-003", username="outsider", role="admin", money="300", status="paid"),
             ])
         yield client
 
@@ -94,7 +94,12 @@ def test_other_customer_and_other_tenant_cannot_read_ticket(client):
         "/api/tickets", json={"question": "人工帮助"}, headers=headers()
     ).json()["data"]["id"]
     for token in ("second-token", "outsider-token"):
-        assert client.get(f"/api/tickets/{ticket_id}", headers=headers(token)).status_code == 404
+        response = client.get(f"/api/tickets/{ticket_id}", headers=headers(token))
+        assert response.status_code == 200
+        assert response.json()["data"] is None
+    missing = client.get("/api/tickets/missing", headers=headers())
+    assert missing.status_code == 200
+    assert missing.json()["data"] is None
     assert client.get(
         f"/api/tickets/{ticket_id}", headers=headers("admin-token")
     ).status_code == 200

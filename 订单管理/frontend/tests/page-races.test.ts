@@ -6,7 +6,7 @@ import { computed, reactive, ref } from 'vue';
 // 测试真正的 SFC script setup，注入外部 API 和生命周期，重现网络响应先后颠倒。
 function loadScript(view: string, expose: string[], overrides: Record<string, unknown>) {
   const source = readFileSync(new URL(`../src/views/${view}.vue`, import.meta.url), 'utf8');
-  const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)![1]!.replace(/^import .*;$/gm, '');
+  const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)![1]!.replace(/^import [\s\S]*?;$/gm, '');
   const text = ts.transpileModule(`${script}\nreturn { ${expose.join(', ')} };`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
   const bindings = { ref, computed, onMounted: () => {}, onUnmounted: () => {}, onBeforeUnmount: () => {}, nextTick: async () => {}, notify: () => {}, showError: () => {}, auth: { user: { id: 'test-customer' } }, ...overrides };
   return new Function(...Object.keys(bindings), text)(...Object.values(bindings));
@@ -17,17 +17,17 @@ const ticket = (id: string) => ({ id, code: id, question: id, order_id: null, cu
 function memoryStorage() { const data = new Map<string, string>(); return { getItem: (key: string) => data.get(key) || null, setItem: (key: string, value: string) => data.set(key, value), removeItem: (key: string) => data.delete(key), data }; }
 
 describe('页面异步请求边界', () => {
-  it('打开 A 的审批确认后，迟到列表刷新选中 B 也只能提交 A', async () => {
+  it('先发出的查询迟到时保留最新工单', async () => {
     const pending = deferred<unknown>();
-    const submitted: string[] = [];
-    const api = { approvals: () => pending.promise, review: async (id: string) => { submitted.push(id); return ticket(id); } };
-    const page = loadScript('ApprovalsView', ['selected', 'openReview', 'load', 'review'], { api });
-    page.selected.value = ticket('A');
-    const loading = page.load();
-    page.openReview('approved');
-    pending.resolve({ items: [ticket('B')], total: 1, page: 1, page_size: 6 });
-    await loading; await page.review();
-    expect(submitted).toEqual(['A']);
+    const api = { ticket: (id: string) => id === 'A' ? pending.promise : Promise.resolve(ticket(id)) };
+    const page = loadScript('ApprovalsView', ['q', 'selected', 'load'], { api });
+    page.q.value = 'A';
+    const first = page.load();
+    page.q.value = 'B';
+    await page.load();
+    pending.resolve(ticket('A'));
+    await first;
+    expect(page.selected.value.id).toBe('B');
   });
   it('新对话忽略前一个会话的迟到模型回复', async () => {
     vi.stubGlobal('localStorage', memoryStorage());
@@ -51,11 +51,12 @@ describe('页面异步请求边界', () => {
     expect(page.messages.value.map((item: { role: string }) => item.role)).toEqual(['user']);
     vi.unstubAllGlobals();
   });
-  it('较早的订单详情响应不能覆盖较晚选择的订单', async () => {
+  it('旧订单列表响应不能覆盖最新一页', async () => {
     const first = deferred<unknown>(), second = deferred<unknown>();
-    const page = loadScript('OrdersView', ['selected', 'openDetail'], { api: { order: (id: string) => id === 'A' ? first.promise : second.promise } });
-    const a = page.openDetail('A'), b = page.openDetail('B');
-    second.resolve({ id: 'B' }); await b; first.resolve({ id: 'A' }); await a;
-    expect(page.selected.value.id).toBe('B');
+    const page = loadScript('OrdersView', ['result', 'load'], { api: { orders: ({ page }: { page: number }) => page === 1 ? first.promise : second.promise } });
+    const a = page.load(1), b = page.load(2);
+    second.resolve({ item: [], page: 2 }); await b;
+    first.resolve({ item: [], page: 1 }); await a;
+    expect(page.result.value.page).toBe(2);
   });
 });

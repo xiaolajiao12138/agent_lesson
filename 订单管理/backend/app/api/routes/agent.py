@@ -122,4 +122,6 @@ def ticket_detail(
     current_user: User = Depends(get_current_user),
 ) -> ApiResponse[agentticketsResult]:
     ticket = read_ticket(session, current_user, ticket_id)
+    if ticket is None:
+        return ApiResponse(data=None)
     return ApiResponse(data=agentticketsResult.model_validate(ticket))

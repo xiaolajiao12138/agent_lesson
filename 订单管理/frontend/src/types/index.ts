@@ -6,6 +6,8 @@ export interface LoginResult { access_token: string; token_type: string; user: U
 export type OrderStatus = 'pending_payment' | 'paid' | 'shipped' | 'completed' | 'cancelled';
 export interface OrderItem { sku: string; name: string; quantity: number; price_cents: number }
 export interface Order { id: string; order_no: string; customer_id: string; customer_name: string; phone: string; address: string; items: OrderItem[]; total_cents: number; status: OrderStatus; created_at: string; tracking_no: string | null }
+export interface OrderListRow { id: string; order: string; username: string; role: string; money: string; status: string }
+export interface OrderListPage { item: OrderListRow[]; total: number; page: number; page_size: number }
 export interface Page<T> { items: T[]; total: number; page: number; page_size: number }
 // 订单查询使用 order；审批搜索继续使用 q，与各自后端接口保持一致。
 export interface ListParams { order?: string; q?: string; status?: string; page?: number; page_size?: number }

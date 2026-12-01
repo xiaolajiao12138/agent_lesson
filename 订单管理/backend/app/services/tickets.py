@@ -84,12 +84,9 @@ def create_ticket(
     return ticket
 
 
-def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket:
+def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket | None:
     check_role(user)
     query = select(Ticket).where(Ticket.id == ticket_id, Ticket.tenant_id == user.tenant_id)
     if user.role != "admin":
         query = query.where(Ticket.customer_id == user.id)
-    ticket = session.scalars(query).one_or_none()
-    if ticket is None:
-        raise HTTPException(status_code=404, detail="工单不存在或无权访问")
-    return ticket
+    return session.scalars(query).one_or_none()
