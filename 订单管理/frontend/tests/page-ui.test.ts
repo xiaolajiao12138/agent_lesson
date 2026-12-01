@@ -7,7 +7,7 @@ import OrdersView from '../src/views/OrdersView.vue';
 import ApprovalsView from '../src/views/ApprovalsView.vue';
 import ChatView from '../src/views/ChatView.vue';
 
-const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), ticket: vi.fn(), answerStream: vi.fn() }));
+const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), tickets: vi.fn(), ticket: vi.fn(), answerStream: vi.fn() }));
 vi.mock('../src/api', () => ({ api: backend }));
 vi.mock('../src/stores/auth', () => ({ auth: { user: { id: 'admin-1', name: '测试管理员', role: 'admin' } }, logout: vi.fn() }));
 vi.mock('../src/stores/notice', () => ({ notify: vi.fn(), showError: vi.fn() }));
@@ -20,6 +20,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   backend.orders.mockResolvedValue({ item: [{ id: order.id, order: order.order_no, username: "customer-account", role: "customer", money: "9.00", status: "paid" }], total: 10, page: 1, page_size: 8 });
   backend.order.mockResolvedValue(order);
+  backend.tickets.mockResolvedValue([ticket]);
   backend.ticket.mockResolvedValue(ticket);
   backend.answerStream.mockResolvedValue({ route: 'answer', message: '后端返回的订单答复' });
 });
@@ -39,6 +40,9 @@ describe('迁移后的页面操作', () => {
   });
   it('用转人工编号查询工单，并显示后端问题和查询错误', async () => {
     const wrapper = mount(ApprovalsView); wrappers.push(wrapper);
+    await flushPromises();
+    expect(backend.tickets).toHaveBeenCalledOnce();
+    expect(wrapper.text()).toContain(ticket.code);
     expect(backend.ticket).not.toHaveBeenCalled();
     const id = 'abcdef0123456789abcdef0123456789';
     await wrapper.get('input').setValue('TKT-' + id.toUpperCase());

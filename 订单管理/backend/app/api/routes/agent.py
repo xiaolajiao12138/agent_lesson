@@ -19,7 +19,7 @@ from ...schemas.agent import (
 from ...schemas.base import ApiResponse
 from ...services.agent import MAX_AGENT_TURNS, ORDER_TOOL, SYSTEM_PROMPT, execute_order_tool
 from ...services.agent_stream import stream_agent_answer
-from ...services.tickets import create_ticket, read_ticket
+from ...services.tickets import create_ticket, list_tickets, read_ticket
 from .auth import get_current_user
 
 agent_router = APIRouter(prefix="/agent", tags=["智能客服"])
@@ -113,6 +113,11 @@ def agenttickets(
         raise HTTPException(status_code=422, detail="Idempotency-Key 不能为空")
     ticket = create_ticket(session, current_user, payload, idempotency_key)
     return ApiResponse(data=agentticketsResult.model_validate(ticket))
+
+
+@ticket_router.get("", response_model=ApiResponse[list[agentticketsResult]])
+def ticket_list(session: Database, current_user: User = Depends(get_current_user)):
+    return ApiResponse(data=[agentticketsResult.model_validate(row) for row in list_tickets(session, current_user)])
 
 
 @ticket_router.get("/{ticket_id}", response_model=ApiResponse[agentticketsResult])

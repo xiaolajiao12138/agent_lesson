@@ -84,9 +84,17 @@ def create_ticket(
     return ticket
 
 
-def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket | None:
+def visible_tickets(user: User):
     check_role(user)
-    query = select(Ticket).where(Ticket.id == ticket_id, Ticket.tenant_id == user.tenant_id)
+    query = select(Ticket).where(Ticket.tenant_id == user.tenant_id)
     if user.role != "admin":
         query = query.where(Ticket.customer_id == user.id)
-    return session.scalars(query).one_or_none()
+    return query
+
+
+def list_tickets(session: Session, user: User):
+    return session.scalars(visible_tickets(user).order_by(Ticket.created_at.desc(), Ticket.id)).all()
+
+
+def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket | None:
+    return session.scalars(visible_tickets(user).where(Ticket.id == ticket_id)).one_or_none()

@@ -90,14 +90,20 @@ def test_same_key_replays_same_ticket_and_rejects_changed_body(client):
 
 
 def test_other_customer_and_other_tenant_cannot_read_ticket(client):
+    assert client.get("/api/tickets", headers=headers()).json()["data"] == []
     ticket_id = client.post(
         "/api/tickets", json={"question": "人工帮助"}, headers=headers()
     ).json()["data"]["id"]
     for token in ("second-token", "outsider-token"):
+        assert client.get("/api/tickets", headers=headers(token)).json()["data"] == []
         response = client.get(f"/api/tickets/{ticket_id}", headers=headers(token))
         assert response.status_code == 200
         assert response.json()["data"] is None
     missing = client.get("/api/tickets/missing", headers=headers())
+    for auth_headers in (headers(), headers("admin-token")):
+        result = client.get("/api/tickets", headers=auth_headers)
+        assert result.status_code == 200
+        assert [row["id"] for row in result.json()["data"]] == [ticket_id]
     assert missing.status_code == 200
     assert missing.json()["data"] is None
     assert client.get(

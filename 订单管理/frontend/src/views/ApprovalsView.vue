@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onMounted, ref } from "vue";
 import { NAlert, NAvatar, NButton, NEmpty, NForm, NInput, NTimeline, NTimelineItem } from "naive-ui";
 import { api } from "../api";
 import type { Ticket } from "../types";
@@ -8,6 +8,7 @@ import Icon from "../components/Icon.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
 const q = ref("");
+const rows = ref<Ticket[]>([]);
 const selected = ref<Ticket | null>(null);
 const loading = ref(false);
 const errorText = ref("");
@@ -16,7 +17,7 @@ let generation = 0;
 
 async function load() {
   const input = q.value.trim();
-  if (!input) return;
+  rows.value = [];
   // 转人工后展示的是 TKT- 编号，详情接口使用原始工单 ID。
   const code = /^TKT-([0-9a-f]{32})$/i.exec(input);
   const id = code ? code[1]!.toLowerCase() : input;
@@ -26,6 +27,11 @@ async function load() {
   notFound.value = false;
   loading.value = true;
   try {
+    if (!input) {
+      const tickets = await api.tickets();
+      if (current === generation) rows.value = tickets;
+      return;
+    }
     const ticket = await api.ticket(id);
     if (current === generation) {
       selected.value = ticket;
@@ -42,6 +48,7 @@ async function load() {
     if (current === generation) loading.value = false;
   }
 }
+onMounted(load);
 </script>
 
 <template>
@@ -54,10 +61,16 @@ async function load() {
   <NForm class="approval-search" @submit.prevent="load">
     <NInput v-model:value="q" placeholder="输入工单编号或工单 ID" clearable
       :input-props="{ 'aria-label': '工单编号或工单 ID' }" />
-    <NButton type="primary" attr-type="submit" :disabled="!q.trim()">查询</NButton>
+    <NButton type="primary" attr-type="submit">查询</NButton>
   </NForm>
   <NAlert v-if="errorText" type="error">{{ errorText }}</NAlert>
   <p v-else-if="loading" role="status">正在查询工单…</p>
+  <ul v-if="rows.length" aria-label="工单列表">
+    <li v-for="row in rows" :key="row.id">
+      <NButton text @click="selected = row">{{ row.code }} · {{ row.question }}</NButton>
+      <StatusBadge :status="row.status" />
+    </li>
+  </ul>
     <article v-if="selected" class="approval-detail">
       <header class="approval-detail-header">
         <div>
@@ -101,8 +114,8 @@ async function load() {
         </section>
       </div>
     </article>
-    <NEmpty v-if="!selected && !loading && !errorText"
-      :description="notFound ? '未查到可查看的工单，请核对完整编号' : '输入工单编号后可查看处理记录'" />
+    <NEmpty v-if="!rows.length && !selected && !loading && !errorText"
+      :description="notFound ? '未查到可查看的工单，请核对完整编号' : '暂无可查看的工单'" />
 </template>
 
 <style scoped>
