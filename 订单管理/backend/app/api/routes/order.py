@@ -1,3 +1,6 @@
+from datetime import datetime
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func, select
 
@@ -53,4 +56,36 @@ def orderlist(
             page=payload.page,
             page_size=payload.page_size,
         )
+    )
+
+
+@order_router.post("/create", response_model=ApiResponse[None])
+def create_order(
+    payload: OrderInput, session: Database, current_user: User = Depends(get_current_user)
+) -> ApiResponse[None]:
+    sub_order = payload.order.strip()
+    sub_money = payload.money.strip()
+    if not sub_order:
+        raise HTTPException(status_code=422, detail="订单号不能为空")
+    if not sub_money:
+        raise HTTPException(status_code=422, detail="订单金额不能为空")
+    # 检查订单号是否已存在
+    validate_order = session.scalar(select(Order).filter_by(order=sub_order))
+    if validate_order:
+        raise HTTPException(status_code=200, detail="订单号已存在")
+    # 订单不存在，就新创建订单
+    new_order = Order(
+        id=uuid4().hex,
+        order=sub_order,
+        role=current_user.role,
+        money=sub_money,
+        status="pending_payment",
+        username=current_user.username,
+        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
+    session.add(new_order)
+    session.commit()
+    return ApiResponse(
+        data=None,
+        message=f"订单 {sub_order} 创建成功",
     )

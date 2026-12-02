@@ -85,7 +85,8 @@ def seed(client):
         user = session.scalars(select(User).where(User.username == "customer")).one()
         user.access_token = "token"
         session.add(Order(
-            id="mine", order="NO-001", username="customer", role="customer", money="100"
+            id="mine", order="NO-001", username="customer", role="customer", money="100",
+            status="paid",
         ))
 
 
@@ -117,6 +118,19 @@ def test_stream_hides_metadata_and_yields_text_deltas(tmp_path, monkeypatch):
         "route": "answer", "order_id": None, "message": "你好，可以帮你查询订单。"
     })
     assert stream.closed
+
+
+def test_order_list_still_returns_when_model_fails(tmp_path, monkeypatch):
+    with client_for(tmp_path, monkeypatch, FakeLLM(FakeStream(OpenAIError("unavailable")))) as client:
+        seed(client)
+        response = client.post(
+            "/api/agent/answer/stream",
+            json={"message": "查询我的订单"},
+            headers={"Authorization": "Bearer token"},
+        )
+        name, data = events(response)[-1]
+    assert name == "done"
+    assert "NO-001｜待发货" in data["message"]
 
 
 def test_fragmented_tool_arguments_survive_the_next_model_turn(tmp_path, monkeypatch):

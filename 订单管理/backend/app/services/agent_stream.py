@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..models.user import User
 from ..schemas.agent import AgentInput, AgentResult, StreamAnswerMetadata
-from .agent import MAX_AGENT_TURNS, ORDER_TOOL, STREAM_SYSTEM_PROMPT, execute_order_tool
+from .agent import MAX_AGENT_TURNS, ORDER_TOOL, STREAM_SYSTEM_PROMPT, execute_order_tool, lookup_orders
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ async def stream_agent_answer(
         {"role": "user", "content": payload.message},
     ]
     visible_ids: set[str] = set()
+    last_orders = None
     try:
         for _ in range(MAX_AGENT_TURNS):
             yield sse("status", {"message": "正在处理你的问题"})
@@ -96,6 +97,9 @@ async def stream_agent_answer(
                         current_user,
                     )
                     visible_ids.update(ids)
+                    tool_result = json.loads(observation)
+                    if "orders" in tool_result:
+                        last_orders = tool_result
                     messages.append({
                         "role": "tool", "tool_call_id": call["id"], "content": observation,
                     })
@@ -106,8 +110,28 @@ async def stream_agent_answer(
             yield sse("done", result.model_dump())
             return
         raise ValueError("问答模型未在限定轮次内完成回答")
-    except OpenAIError:
-        logger.exception("流式问答模型请求失败")
+    except OpenAIError as error:
+        logger.exception("流式问答模型请求失败 (%s)", type(error).__name__)
+        if last_orders is None and payload.message.strip().rstrip("。！!?？") in {
+            "查询我的订单", "查一下我的订单", "查看我的订单",
+        }:
+            observation, _ = await run_in_threadpool(lookup_orders, session, current_user, None)
+            last_orders = json.loads(observation)
+        if last_orders is not None:
+            orders = last_orders["orders"]
+            lines = [
+                f"{row['order_no']}｜{row['status_label']}｜金额 {row['amount']}"
+                for row in orders
+            ]
+            details = "\n".join(lines) if lines else "当前查询没有匹配的订单。"
+            if last_orders["truncated"]:
+                details += "\n仅显示前 10 条。"
+            result = AgentResult(
+                route="answer",
+                message=f"模型暂时不可用，以下是系统查到的订单数据：\n{details}"[:2000],
+            )
+            yield sse("done", result.model_dump())
+            return
         yield sse("error", {"code": 502, "message": "问答模型暂时不可用，请重试"})
     except ValueError:
         logger.exception("流式问答输出校验失败")

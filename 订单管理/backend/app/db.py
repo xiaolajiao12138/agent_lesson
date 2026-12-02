@@ -3,9 +3,10 @@
 知识对应：SQLAlchemy、上下文管理器、yield、FastAPI Depends。
 这里只提供会话和 Base，不定义订单表、不自动建表、不提供业务 SQL。
 """
+
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, TypeAlias
 
 from fastapi import Depends, Request
 from sqlalchemy import create_engine, event
@@ -32,6 +33,7 @@ def build_engine(settings: Settings):
         options["connect_args"] = {"check_same_thread": False, "timeout": 10}
     engine = create_engine(url, **options)
     if url.get_backend_name() == "sqlite":
+
         @event.listens_for(engine, "connect")
         def enable_foreign_keys(connection, _record):
             cursor = connection.cursor()
@@ -39,6 +41,7 @@ def build_engine(settings: Settings):
                 cursor.execute("PRAGMA foreign_keys=ON")
             finally:
                 cursor.close()
+
     return engine
 
 
@@ -51,4 +54,4 @@ def get_session(request: Request) -> Iterator[Session]:
         yield session
 
 
-Database = Annotated[Session, Depends(get_session)]
+Database: TypeAlias = Annotated[Session, Depends(get_session)]

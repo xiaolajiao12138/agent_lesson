@@ -66,9 +66,7 @@ VITE_BACKEND_TARGET=http://127.0.0.1:8001
 
 配置优先级从低到高：学习仓库根目录 `.env` → 本项目 `.env` → `backend/.env` → 当前进程环境变量。
 
-自动复用 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODEL_NAME`。模板 `backend/.env.example` 不自动加载。
-
-应用启动后，真实 AsyncOpenAI 客户端位于 `request.app.state.llm_client`，模型名位于 `request.app.state.settings.openai_model`。配置不完整时客户端为 None。框架初始化不会主动发送付费请求；问答接口和模型调用仍由你编写。
+在 `backend/.env` 填写北京地域百炼密钥 `DASHSCOPE_API_KEY`，默认模型为 `qwen-plus`。可用 `QWEN_MODEL` 修改模型，用 `DASHSCOPE_BASE_URL` 设置业务空间专属兼容接口地址。普通问答和流式工具调用共用此配置。
 
 密钥仅在 Python 后端读取，不得放入前端或任何 VITE_ 变量。
 

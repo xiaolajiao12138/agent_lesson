@@ -2,6 +2,7 @@
  * 成功响应约定：{ code: 200, message: string, data: T }。
  */
 import { http } from "../utils/http/axios";
+import type { Result } from "../utils/http/axios/types";
 import { consumeAnswerStream, type AnswerStreamEvent } from "../utils/answerStream";
 import type {
   ChatAnswer,
@@ -23,6 +24,8 @@ export const api = {
   login: (data: LoginInput): Promise<LoginResult> =>
     http.post<LoginResult>({ url: "/auth/login", data }, { withToken: false }),
   me: (): Promise<User> => http.get<User>({ url: "/auth/me" }),
+  createOrder: (data: { order: string; money: string }) =>
+    http.post<Result<null>>({ url: "/order/create", data }, { returnEnvelope: true }),
   orders: (params: ListParams = {}): Promise<OrderListPage> =>
     http.post<OrderListPage>({
       url: "/order/list",

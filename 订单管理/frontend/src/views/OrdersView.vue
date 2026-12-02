@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onMounted, ref } from "vue";
 import { api } from "../api";
+import { notify } from "../stores/notice";
 import type { OrderListPage, OrderListRow } from "../types";
 import { money, orderLabels } from "../utils/format";
 import {
@@ -12,6 +13,7 @@ import {
   NDescriptionsItem,
   NEmpty,
   NForm,
+  NFormItem,
   NInput,
   NPagination,
   NSelect,
@@ -22,26 +24,74 @@ import type { DataTableColumns } from "naive-ui";
 import Icon from "../components/Icon.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import Modal from "../components/Modal.vue";
-const result = ref<OrderListPage>({ item: [], total: 0, page: 1, page_size: 8 });
+const creating = ref(false);
+const submitting = ref(false);
+const orderNo = ref("");
+const amount = ref("");
+const createError = ref("");
+
+function openCreate() {
+  orderNo.value = "";
+  amount.value = "";
+  createError.value = "";
+  creating.value = true;
+}
+
+async function submitOrder() {
+  if (submitting.value) return;
+  const order = orderNo.value.trim();
+  const money = amount.value.trim();
+  if (!order || order.length > 16) {
+    createError.value = "请输入 1 至 16 个字符的订单号";
+    return;
+  }
+  if (!/^\d+(\.\d{1,2})?$/.test(money) || !/[1-9]/.test(money)) {
+    createError.value = "请输入大于 0 的金额，最多保留两位小数";
+    return;
+  }
+  submitting.value = true;
+  createError.value = "";
+  try {
+    const { message } = await api.createOrder({ order, money });
+    creating.value = false;
+    notify(message);
+    resetFilters();
+  } catch (error) {
+    createError.value =
+      error instanceof Error && "code" in error && error.code === 404
+        ? "创建订单接口尚未接入"
+        : error instanceof Error
+          ? error.message
+          : "提交失败，请重试";
+  } finally {
+    submitting.value = false;
+  }
+}
+const result = ref<OrderListPage>({
+  item: [],
+  total: 0,
+  page: 1,
+  page_size: 8,
+});
 const q = ref(""),
   status = ref(""),
   loading = ref(false),
   errorText = ref(""),
   selected = ref<OrderListRow | null>(null);
-const totalAmount = computed(() =>
-  {
-    let total = 0;
-    for (const row of result.value.item) {
-      const amount = row.money.trim();
-      if (!/^-?\d+(\.\d{1,2})?$/.test(amount)) return null;
-      total += Math.round(Number(amount) * 100);
-      if (!Number.isSafeInteger(total)) return null;
-    }
-    return total;
-  },
-);
+const totalAmount = computed(() => {
+  let total = 0;
+  for (const row of result.value.item) {
+    const amount = row.money.trim();
+    if (!/^-?\d+(\.\d{1,2})?$/.test(amount)) return null;
+    total += Math.round(Number(amount) * 100);
+    if (!Number.isSafeInteger(total)) return null;
+  }
+  return total;
+});
 const paidCount = computed(
-  () => result.value.item.filter((item) => ["paid", "待发货"].includes(item.status)).length,
+  () =>
+    result.value.item.filter((item) => ["paid", "待发货"].includes(item.status))
+      .length,
 );
 let generation = 0;
 async function load(page = 1) {
@@ -75,15 +125,26 @@ const columns: DataTableColumns<OrderListRow> = [
   { title: "订单号", key: "order" },
   { title: "客户账号", key: "username" },
   { title: "订单金额", key: "money" },
-  { title: "订单状态", key: "status", render: (row) => h(StatusBadge, { status: row.status }) },
+  {
+    title: "订单状态",
+    key: "status",
+    render: (row) => h(StatusBadge, { status: row.status }),
+  },
   {
     title: "操作",
     key: "actions",
-    render: (row) => h(
-      NButton,
-      { text: true, type: "primary", onClick: () => { selected.value = row; } },
-      { default: () => "查看详情" },
-    ),
+    render: (row) =>
+      h(
+        NButton,
+        {
+          text: true,
+          type: "primary",
+          onClick: () => {
+            selected.value = row;
+          },
+        },
+        { default: () => "查看详情" },
+      ),
   },
 ];
 function resetFilters() {
@@ -100,10 +161,13 @@ function resetFilters() {
       <h1>订单查询</h1>
       <p>按订单号和状态查询订单。</p>
     </div>
-    <NButton :loading="loading" @click="load(result.page)"
-      ><template #icon><Icon name="refresh" :size="17" /></template
-      >刷新数据</NButton
-    >
+    <NSpace>
+      <NButton type="primary" @click="openCreate">创建订单</NButton>
+      <NButton :loading="loading" @click="load(result.page)"
+        ><template #icon><Icon name="refresh" :size="17" /></template
+        >刷新数据</NButton
+      >
+    </NSpace>
   </div>
   <div class="stats-grid">
     <NCard
@@ -193,10 +257,46 @@ function resetFilters() {
   <Modal v-if="selected" title="订单详情" @close="selected = null">
     <NDescriptions bordered :column="1">
       <NDescriptionsItem label="订单号">{{ selected.order }}</NDescriptionsItem>
-      <NDescriptionsItem label="客户账号">{{ selected.username }}</NDescriptionsItem>
-      <NDescriptionsItem label="订单金额">{{ selected.money }}</NDescriptionsItem>
-      <NDescriptionsItem label="订单状态"><StatusBadge :status="selected.status" /></NDescriptionsItem>
+      <NDescriptionsItem label="客户账号">{{
+        selected.username
+      }}</NDescriptionsItem>
+      <NDescriptionsItem label="订单金额">{{
+        selected.money
+      }}</NDescriptionsItem>
+      <NDescriptionsItem label="订单状态"
+        ><StatusBadge :status="selected.status"
+      /></NDescriptionsItem>
     </NDescriptions>
+  </Modal>
+  <Modal
+    v-if="creating"
+    title="创建订单"
+    :busy="submitting"
+    @close="creating = false"
+  >
+    <NForm :disabled="submitting" @submit.prevent="submitOrder">
+      <NFormItem label="订单号" required>
+        <NInput
+          v-model:value="orderNo"
+          :maxlength="16"
+          placeholder="填写新订单号"
+        />
+      </NFormItem>
+      <NFormItem label="订单金额（元）" required>
+        <NInput
+          v-model:value="amount"
+          placeholder="例如 89.90"
+          :input-props="{ inputmode: 'decimal' }"
+        />
+      </NFormItem>
+      <NAlert v-if="createError" type="error">{{ createError }}</NAlert>
+      <div class="modal-actions">
+        <NButton :disabled="submitting" @click="creating = false">取消</NButton>
+        <NButton type="primary" attr-type="submit" :loading="submitting"
+          >提交订单</NButton
+        >
+      </div>
+    </NForm>
   </Modal>
 </template>
 

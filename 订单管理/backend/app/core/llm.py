@@ -10,7 +10,7 @@ from .config import Settings
 
 def _client_options(settings: Settings) -> dict:
     if not settings.model_configured:
-        raise RuntimeError("请配置 OPENAI_API_KEY 和 OPENAI_MODEL_NAME")
+        raise RuntimeError("请配置 DASHSCOPE_API_KEY 和 QWEN_MODEL")
     return dict(api_key=settings.openai_api_key, base_url=settings.openai_base_url,
                 timeout=settings.model_timeout, max_retries=1)
 

@@ -1,6 +1,7 @@
 import type { AxiosRequestConfig, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 export interface Result<T = unknown> { code: number; message: string; data: T; request_id?: string }
 export interface RequestOptions {
+  returnEnvelope?: boolean;
   withToken?: boolean;
   isTransformResponse?: boolean;
   isReturnNativeResponse?: boolean;

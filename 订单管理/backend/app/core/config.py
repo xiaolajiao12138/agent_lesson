@@ -30,8 +30,8 @@ class Settings:
     debug: bool = False
     database_url: str = f"sqlite:///{(BACKEND_DIR / 'data/orders.db').as_posix()}"
     openai_api_key: str = field(default="", repr=False)
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = ""
+    openai_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    openai_model: str = "qwen-plus"
     model_timeout: float = 60.0
     cors_origins: tuple[str, ...] = ("http://127.0.0.1:5174", "http://localhost:5174")
 
@@ -44,30 +44,18 @@ class Settings:
     def from_env(cls) -> "Settings":
         values: dict[str, str] = {}
 
-        def merge(source: dict[str, str]) -> None:
-            # 兼容学习仓库 .env 的旧名称，并让较高优先级来源覆盖较低优先级来源。
-            aliases = {
-                "api_key": "OPENAI_API_KEY",
-                "base_url": "OPENAI_BASE_URL",
-                "mode": "OPENAI_MODEL_NAME",
-            }
-            values.update(source)
-            for old_name, new_name in aliases.items():
-                if old_name in source and new_name not in source:
-                    values[new_name] = source[old_name]
-
         for path in (PROJECT_DIR.parent / ".env", PROJECT_DIR / ".env", BACKEND_DIR / ".env"):
             if path.is_file():
-                merge({key: value for key, value in dotenv_values(path).items() if value is not None})
-        merge(dict(os.environ))
+                values.update({key: value for key, value in dotenv_values(path).items() if value is not None})
+        values.update(os.environ)
         defaults = cls()
         return cls(
             app_name=values.get("ORDER_APP_NAME", defaults.app_name),
             debug=parse_bool(values.get("ORDER_DEBUG", "false")),
             database_url=values.get("ORDER_DATABASE_URL", defaults.database_url),
-            openai_api_key=values.get("OPENAI_API_KEY", ""),
-            openai_base_url=values.get("OPENAI_BASE_URL", defaults.openai_base_url).rstrip("/"),
-            openai_model=values.get("OPENAI_MODEL_NAME", values.get("OPENAI_MODEL", "")),
+            openai_api_key=values.get("DASHSCOPE_API_KEY", ""),
+            openai_base_url=values.get("DASHSCOPE_BASE_URL", defaults.openai_base_url).rstrip("/"),
+            openai_model=values.get("QWEN_MODEL", defaults.openai_model),
             model_timeout=float(values.get("ORDER_MODEL_TIMEOUT", "60")),
             cors_origins=tuple(origin.strip() for origin in values.get("ORDER_CORS_ORIGINS", ",".join(defaults.cors_origins)).split(",") if origin.strip()),
         )

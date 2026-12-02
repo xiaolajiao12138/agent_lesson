@@ -18,6 +18,7 @@ class OrderInput(BaseModel):
     status: str = Field(default="", description="订单状态，可选", max_length=32)
     page: int = Field(description="订单页", default=1)
     page_size: int = Field(description="订单页码数", default=10)
+    money: str = Field(description="订单金额", default=0)
 
 
 class OrderResult(BaseModel):

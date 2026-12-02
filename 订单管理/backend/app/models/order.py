@@ -11,4 +11,5 @@ class Order(Base):
     role: Mapped[str] = mapped_column(String(32))
     money: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column()
-    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    username: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[str] = mapped_column(String(32))

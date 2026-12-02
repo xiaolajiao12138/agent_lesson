@@ -25,7 +25,7 @@ export const transform: AxiosTransform = {
     const body = response.data;
     if (!body || typeof body.code !== 'number') throw new ApiError('接口响应不符合 { code, message, data } 约定', 502);
     if (body.code !== 200) throw new ApiError(body.message || '操作失败', body.code, body.request_id);
-    return body.data;
+    return options.returnEnvelope ? body : body.data;
   },
   async responseInterceptorsCatch(error) {
     if (error instanceof ApiError) return error;
