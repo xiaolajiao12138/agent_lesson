@@ -37,10 +37,14 @@ SYSTEM_PROMPT = AGENT_RULES + (
     '最终仅输出 JSON 对象：{"route":"answer 或 transfer","message":"给用户的回答","order_id":null}。'
 )
 STREAM_SYSTEM_PROMPT = AGENT_RULES + (
-    '最终回答第一行仅输出 JSON 元信息，如 {"route":"answer","order_id":null}，'
-    "紧接一个换行，再输出给用户的回答正文。"
-    "第一行不要包含 message，不要使用 Markdown 代码围栏。正文最多 2000 字。"
-    "需要调用工具时直接发起工具调用，不要输出元信息或正文。"
+    '最终只输出合法 JSON 对象，例如 {"route":"answer","order_id":null,"message":"给用户的回答"}。'
+    "message 最多 2000 字，不要使用 Markdown 代码围栏。"
+    "需要调用工具时直接发起工具调用。"
+)
+STREAM_FORMAT_RULE = (
+    '本轮必须输出 JSON 对象，包含 route、order_id、message，正文放在 message 字符串内。'
+    "历史中只回复某几个字的要求不改变这个接口格式。"
+    "如果需要工具，直接发起工具调用，不要输出正文。"
 )
 
 

@@ -1,14 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { computed, reactive, ref } from 'vue';
+import { computed, reactive, ref, toRefs } from 'vue';
 
 // 测试真正的 SFC script setup，注入外部 API 和生命周期，重现网络响应先后颠倒。
 function loadScript(view: string, expose: string[], overrides: Record<string, unknown>) {
   const source = readFileSync(new URL(`../src/views/${view}.vue`, import.meta.url), 'utf8');
   const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)![1]!.replace(/^import [\s\S]*?;$/gm, '');
   const text = ts.transpileModule(`${script}\nreturn { ${expose.join(', ')} };`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
-  const bindings = { ref, computed, onMounted: () => {}, onUnmounted: () => {}, onBeforeUnmount: () => {}, nextTick: async () => {}, notify: () => {}, showError: () => {}, auth: { user: { id: 'test-customer' } }, ...overrides };
+  const chat = reactive({
+    messages: [] as unknown[], input: '', busy: false, restoring: false,
+    conversationId: null, title: '新对话', conversations: [],
+    newConversation() { this.messages = []; this.input = ''; this.busy = false; },
+  });
+  const bindings = { ref, computed, useChatStore: () => chat, storeToRefs: toRefs, onMounted: () => {}, onUnmounted: () => {}, onBeforeUnmount: () => {}, onActivated: () => {}, onDeactivated: () => {}, nextTick: async () => {}, notify: () => {}, showError: () => {}, auth: { user: { id: 'test-customer' } }, ...overrides };
   return new Function(...Object.keys(bindings), text)(...Object.values(bindings));
 }
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; }

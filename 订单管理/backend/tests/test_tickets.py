@@ -28,9 +28,9 @@ def client(tmp_path):
             ])
             session.flush()
             session.add_all([
-                Order(id="mine", order="NO-001", username="customer", role="customer", money="100", status="paid"),
-                Order(id="others", order="NO-002", username="second", role="customer", money="200", status="paid"),
-                Order(id="foreign", order="NO-003", username="outsider", role="admin", money="300", status="paid"),
+                Order(id="mine", order="NO-001", username="customer", role="customer", money="100", status="paid", created_at="2026-12-04T00:00:00Z"),
+                Order(id="others", order="NO-002", username="second", role="customer", money="200", status="paid", created_at="2026-12-04T00:00:00Z"),
+                Order(id="foreign", order="NO-003", username="outsider", role="admin", money="300", status="paid", created_at="2026-12-04T00:00:00Z"),
             ])
         yield client
 

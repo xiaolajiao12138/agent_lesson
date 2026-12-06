@@ -3,7 +3,8 @@ import { ApiError } from './http/axios/axiosTransform';
 
 export type AnswerStreamEvent =
   | { type: 'status'; message: string }
-  | { type: 'delta'; content: string };
+  | { type: 'delta'; content: string }
+  | { type: 'conversation'; id: string; title: string };
 
 /** 网络分片未必与 SSE 事件或中文字符边界一致，因此需要缓冲和流式解码。 */
 export async function consumeAnswerStream(
@@ -33,6 +34,9 @@ export async function consumeAnswerStream(
         if (!data || typeof data !== 'object') throw new Error('回答数据格式异常，请重试');
         if (type === 'error') throw new ApiError(data.message || '回答生成失败', data.code || 502);
         if (type === 'status' && typeof data.message === 'string') onEvent({ type, message: data.message });
+        if (type === 'conversation' && typeof data.id === 'string' && typeof data.title === 'string') {
+          onEvent({ type, id: data.id, title: data.title });
+        }
         if (type === 'delta' && typeof data.content === 'string') onEvent({ type, content: data.content });
         if (type === 'done') {
           if (!['answer', 'transfer'].includes(data.route) || typeof data.message !== 'string' ||

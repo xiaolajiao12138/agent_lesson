@@ -18,6 +18,7 @@ class AgentInput(BaseModel):
 
     message: ChatText
     history: list[ChatMessage] = Field(default_factory=list, max_length=10)
+    conversation_id: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
 
 
 class AgentResult(BaseModel):
@@ -26,6 +27,8 @@ class AgentResult(BaseModel):
     route: Literal["answer", "transfer"]
     message: ChatText
     order_id: str | None = None
+    conversation_id: str | None = None
+    title: str | None = None
 
 
 class StreamAnswerMetadata(BaseModel):
@@ -33,6 +36,40 @@ class StreamAnswerMetadata(BaseModel):
 
     route: Literal["answer", "transfer"]
     order_id: str | None = None
+
+
+class ConversationSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def restore_utc(cls, value: datetime) -> datetime:
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+class SavedChatMessage(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    role: Literal["system", "user", "assistant", "tool"]
+    message: str
+    content: dict
+    status: Literal["pending", "complete", "failed", "interrupted"]
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def restore_utc(cls, value: datetime) -> datetime:
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+class ConversationDetail(ConversationSummary):
+    messages: list[SavedChatMessage]
 
 
 class DashorderArgs(BaseModel):

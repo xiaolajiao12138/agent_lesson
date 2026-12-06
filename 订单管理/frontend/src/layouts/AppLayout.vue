@@ -7,6 +7,10 @@ import { auth, logout } from '../stores/auth';
 import Icon from '../components/Icon.vue';
 const route = useRoute(), router = useRouter();
 const mobileOpen = ref(false);
+// 更换身份时销毁整组缓存，避免复用上一位用户的聊天实例。
+const chatCacheKey = computed(() => JSON.stringify([
+  auth.user?.tenant_id ?? null, auth.user?.id ?? null,
+]));
 // 菜单按当前身份展示，真正的访问限制仍由路由守卫和后端鉴权负责。
 const menus = computed<MenuOption[]>(() => [
   { path: '/chat', title: '智能客服', icon: 'chat', show: true },
@@ -36,7 +40,13 @@ function signOut() { logout(); router.push('/login'); }
     <main class="workspace">
       <header class="topbar"><div class="breadcrumb"><NButton class="mobile-menu" quaternary circle aria-label="展开菜单" aria-controls="workspace-navigation" :aria-expanded="mobileOpen" @click="mobileOpen = !mobileOpen"><template #icon><Icon name="menu" /></template></NButton><span>工作台</span><span class="slash">/</span><strong>{{ route.meta.title }}</strong></div><div class="topbar-right"><span class="environment"><span></span>接口联调</span><span class="topbar-divider"></span><span class="topbar-name">{{ auth.user?.name }}</span><NAvatar round :size="28">{{ auth.user?.name.slice(0, 1) }}</NAvatar></div></header>
       <div class="mode-banner live"><Icon name="shield" :size="16" /><span>数据通过后端接口加载，尚未实现的接口会显示错误。</span></div>
-      <div class="page-content"><RouterView /></div>
+      <div class="page-content">
+        <RouterView v-slot="{ Component }">
+          <KeepAlive :key="chatCacheKey" include="ChatView">
+            <component :is="Component" />
+          </KeepAlive>
+        </RouterView>
+      </div>
       <footer class="workspace-footer"><span>订单管理 · 服务工作台</span><span>前后端接口联调中</span></footer>
     </main>
   </div>

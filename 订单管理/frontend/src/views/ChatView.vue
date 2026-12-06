@@ -1,31 +1,19 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue";
+import { storeToRefs } from "pinia";
 import { NButton, NCard, NForm, NFormItem, NInput, NSelect } from "naive-ui";
 import { api } from "../api";
 import { auth } from "../stores/auth";
+import { useChatStore } from "../stores/chat";
 import { notify, showError } from "../stores/notice";
-import type { ChatAnswer, OrderListRow, Ticket } from "../types";
+import type { ChatViewMessage as Message, OrderListRow } from "../types";
 import Icon from "../components/Icon.vue";
 import Modal from "../components/Modal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import { dateTime } from "../utils/format";
-interface Message {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  route?: ChatAnswer["route"];
-  ticket?: Ticket;
-  order_id?: string | null;
-  question?: string;
-  error?: boolean;
-  errorText?: string;
-  streaming?: boolean;
-  progress?: string;
-}
-const messages = ref<Message[]>([]),
-  input = ref(""),
-  busy = ref(false),
-  scroller = ref<HTMLElement | null>(null);
+const chat = useChatStore();
+const { messages, input, busy, restoring, conversationId, title, conversations } = storeToRefs(chat);
+const scroller = ref<HTMLElement | null>(null);
 const orders = ref<OrderListRow[]>([]),
   showTransfer = ref(false),
   transferring = ref(false),
@@ -35,13 +23,28 @@ const transferQuestion = ref(""),
   transferKey = ref(""),
   activeMessage = ref<Message | null>(null);
 const chatOwnerId = auth.user?.id;
+const chatOwnerTenantId = auth.user?.tenant_id;
 let conversationGeneration = 0,
   mounted = true;
+let pageVisible = true,
+  cachedScrollTop = 0;
 let answerController: AbortController | null = null;
 const isActive = (generation: number) =>
   mounted &&
   generation === conversationGeneration &&
-  auth.user?.id === chatOwnerId;
+  auth.user?.id === chatOwnerId &&
+  auth.user?.tenant_id === chatOwnerTenantId;
+// KeepAlive 切页只停用组件，保留消息并继续接收流；真正卸载时才取消请求。
+onDeactivated(() => {
+  pageVisible = false;
+  cachedScrollTop = scroller.value?.scrollTop ?? 0;
+  showTransfer.value = false;
+});
+onActivated(async () => {
+  pageVisible = true;
+  await nextTick();
+  if (pageVisible && scroller.value) scroller.value.scrollTop = cachedScrollTop;
+});
 onBeforeUnmount(() => {
   mounted = false;
   ++conversationGeneration;
@@ -54,12 +57,18 @@ const suggestions = [
 ];
 async function scrollBottom() {
   await nextTick();
+  if (!pageVisible || !mounted) return;
   scroller.value?.scrollTo({
     top: scroller.value.scrollHeight,
     behavior: "smooth",
   });
 }
 onMounted(async () => {
+  try {
+    await chat.initialize(auth.user);
+  } catch (error) {
+    showError(error);
+  }
   try {
     orders.value = (await api.orders({ page_size: 100 })).item;
   } catch (error) {
@@ -69,7 +78,7 @@ onMounted(async () => {
 });
 async function send(value?: string) {
   const question = (value || input.value).trim();
-  if (!question || busy.value) return;
+  if (!question || busy.value || restoring.value) return;
   const generation = conversationGeneration;
   const history = messages.value
     .filter((item) => !item.error && !item.streaming)
@@ -97,16 +106,20 @@ async function send(value?: string) {
   const answerCard = messages.value[messages.value.length - 1]!;
   try {
     const answer = await api.answerStream(
-      { message: question, history },
+      { message: question, history, conversation_id: conversationId.value },
       (event) => {
         if (!isActive(generation)) return;
-        if (event.type === "delta") answerCard.content += event.content;
+        if (event.type === "conversation") chat.rememberConversation(event.id, event.title);
+        else if (event.type === "delta") answerCard.content += event.content;
         else answerCard.progress = event.message;
         scrollBottom();
       },
       controller.signal,
     );
     if (!isActive(generation)) return;
+    if (answer.conversation_id && answer.title) {
+      chat.rememberConversation(answer.conversation_id, answer.title);
+    }
     Object.assign(answerCard, {
       content: answer.message,
       route: answer.route,
@@ -193,12 +206,26 @@ function resetChat() {
   ++conversationGeneration;
   answerController?.abort();
   answerController = null;
-  messages.value = [];
-  input.value = "";
-  busy.value = false;
+  chat.newConversation();
   showTransfer.value = false;
   transferring.value = false;
+  cachedScrollTop = 0;
 }
+
+async function selectConversation(id: string) {
+  ++conversationGeneration;
+  showTransfer.value = false;
+  try {
+    await chat.selectConversation(id);
+    cachedScrollTop = 0;
+    scrollBottom();
+  } catch (error) {
+    showError(error);
+  }
+}
+const conversationOptions = computed(() => conversations.value.map(item => ({
+  label: item.title, value: item.id,
+})));
 
 const transferOrderOptions = computed(() => [
   { label: "不关联具体订单", value: "" },
@@ -222,10 +249,21 @@ const transferOrderOptions = computed(() => [
   </div>
   <div class="chat-workspace">
     <section class="chat-panel">
+      <div class="conversation-picker">
+        <NSelect
+          :value="conversationId"
+          :options="conversationOptions"
+          :disabled="busy || restoring"
+          :loading="restoring"
+          placeholder="选择已保存的对话"
+          aria-label="选择历史对话"
+          @update:value="selectConversation"
+        />
+      </div>
       <header class="chat-panel-header">
         <div class="assistant-avatar"><Icon name="spark" :size="22" /></div>
         <div>
-          <strong>订单服务助手</strong><small>回复由后端问答服务提供</small>
+          <strong>{{ title }}</strong><small>订单服务助手 · 对话自动保存</small>
         </div>
         <span class="subtle-chip">AI ASSISTANT</span>
       </header>
@@ -355,7 +393,7 @@ const transferOrderOptions = computed(() => [
           placeholder="输入订单问题，Enter 发送，Shift + Enter 换行…"
           :maxlength="2000"
           :autosize="{ minRows: 2, maxRows: 5 }"
-          :disabled="busy"
+          :disabled="busy || restoring"
           :input-props="{ 'aria-label': '输入你的问题' }"
           @keydown.enter.exact.prevent="send()"
         />
@@ -368,7 +406,7 @@ const transferOrderOptions = computed(() => [
           ><NButton
             type="primary"
             :loading="busy"
-            :disabled="busy || !input.trim()"
+            :disabled="busy || restoring || !input.trim()"
             attr-type="submit"
             ><template #icon><Icon name="send" :size="16" /></template
             >发送</NButton
@@ -452,6 +490,7 @@ const transferOrderOptions = computed(() => [
 </template>
 
 <style scoped>
+.conversation-picker { padding: 12px 20px 0; }
 .answer-card {
   min-width: min(390px, 100%);
   border-radius: 12px;

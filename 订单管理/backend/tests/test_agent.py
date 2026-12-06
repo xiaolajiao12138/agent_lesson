@@ -93,8 +93,8 @@ def seed_orders(client):
         user.access_token = "customer-token"
         session.add_all(
             [
-                Order(id="mine", order="NO-001", username="customer", role="customer", money="100"),
-                Order(id="other", order="NO-002", username="admin", role="admin", money="999"),
+                Order(id="mine", order="NO-001", username="customer", role="customer", money="100", status="paid", created_at="2026-12-04T00:00:00Z"),
+                Order(id="other", order="NO-002", username="admin", role="admin", money="999", status="paid", created_at="2026-12-04T00:00:00Z"),
             ]
         )
 
@@ -145,11 +145,12 @@ def test_agent_sends_tool_results_once_and_only_own_orders(tmp_path, monkeypatch
             headers={"Authorization": "Bearer customer-token"},
         )
         assert response.status_code == 200, response.json()
-        assert response.json()["data"] == {
+        assert {key: response.json()["data"][key] for key in ("route", "message", "order_id")} == {
             "route": "transfer",
             "message": "无法核实发货状态，请转人工。",
             "order_id": "mine",
         }
+        assert response.json()["data"]["conversation_id"]
         tools = llm.chat.completions.requests[0]["tools"]
         assert tools[0]["function"]["name"] == "lookup_orders"
         parameters = tools[0]["function"]["parameters"]

@@ -7,18 +7,37 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from openai import OpenAIError
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from ...db import Database
+from ...models.conversation import Conversation
 from ...models.user import User
 from ...schemas.agent import (
     AgentInput,
     AgentResult,
+    ConversationDetail,
+    ConversationSummary,
+    SavedChatMessage,
     agentticketsInput,
     agentticketsResult,
 )
 from ...schemas.base import ApiResponse
-from ...services.agent import MAX_AGENT_TURNS, ORDER_TOOL, SYSTEM_PROMPT, execute_order_tool
+from ...services.agent import (
+    MAX_AGENT_TURNS,
+    ORDER_TOOL,
+    STREAM_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    execute_order_tool,
+)
 from ...services.agent_stream import stream_agent_answer
+from ...services.conversations import (
+    append_message,
+    begin_turn,
+    complete_turn,
+    fail_turn,
+    owned_conversation,
+    saved_messages,
+)
 from ...services.tickets import create_ticket, list_tickets, read_ticket
 from .auth import get_current_user
 
@@ -38,50 +57,49 @@ async def agentanswer(
     if client is None:
         raise HTTPException(status_code=503, detail="问答模型尚未配置")
 
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        *[item.model_dump() for item in payload.history],
-        {"role": "user", "content": payload.message},
-    ]
+    turn = begin_turn(session, current_user, payload, SYSTEM_PROMPT)
+    messages = turn.messages
     visible_order_ids: set[str] = set()
 
-    # 每次模型响应可能包含多个工具调用；全部执行并回传后再请求下一轮。
-    for _ in range(MAX_AGENT_TURNS):
-        try:
-            response = await client.chat.completions.create(
-                model=request.app.state.settings.openai_model,
-                messages=messages,
-                tools=ORDER_TOOL,
-                tool_choice="auto",
-            )
-        except OpenAIError:
-            logger.exception("订单客服模型请求失败")
-            raise HTTPException(status_code=502, detail="问答模型暂时不可用") from None
-
-        if not response.choices:
-            raise HTTPException(status_code=502, detail="问答模型未返回结果")
-        assistant_msg = response.choices[0].message
-        if not assistant_msg.tool_calls:
+    try:
+        for _ in range(MAX_AGENT_TURNS):
             try:
-                result = AgentResult.model_validate_json(assistant_msg.content or "")
-            except (ValidationError, ValueError):
-                raise HTTPException(status_code=502, detail="问答模型返回格式错误") from None
-            if result.order_id is not None and result.order_id not in visible_order_ids:
-                raise HTTPException(
-                    status_code=502, detail="问答模型返回了未经核实的订单"
-                ) from None
-            return ApiResponse(data=result)
-
-        # 一条 assistant 消息可同时请求多个工具；只追加一次，再逐条追加工具结果。
-        messages.append(assistant_msg.model_dump(exclude_none=True))
-        for call in assistant_msg.tool_calls:
-            observation, order_ids = execute_order_tool(
-                call.function.name, call.function.arguments, session, current_user
-            )
-            visible_order_ids.update(order_ids)
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": observation})
-
-    raise HTTPException(status_code=502, detail="问答模型未在限定轮次内完成回答")
+                response = await client.chat.completions.create(
+                    model=request.app.state.settings.openai_model,
+                    messages=messages,
+                    tools=ORDER_TOOL,
+                    tool_choice="auto",
+                    response_format={"type": "json_object"},
+                )
+            except OpenAIError:
+                logger.exception("订单客服模型请求失败")
+                raise HTTPException(status_code=502, detail="问答模型暂时不可用") from None
+            if not response.choices:
+                raise HTTPException(status_code=502, detail="问答模型未返回结果")
+            assistant_msg = response.choices[0].message
+            if not assistant_msg.tool_calls:
+                try:
+                    result = AgentResult.model_validate_json(assistant_msg.content or "")
+                except (ValidationError, ValueError):
+                    raise HTTPException(status_code=502, detail="问答模型返回格式错误") from None
+                if result.order_id is not None and result.order_id not in visible_order_ids:
+                    raise HTTPException(502, "问答模型返回了未经核实的订单")
+                return ApiResponse(data=complete_turn(session, turn, result))
+            raw = assistant_msg.model_dump(exclude_none=True)
+            messages.append(raw)
+            append_message(session, turn, raw)
+            for call in assistant_msg.tool_calls:
+                observation, order_ids = execute_order_tool(
+                    call.function.name, call.function.arguments, session, current_user
+                )
+                visible_order_ids.update(order_ids)
+                raw = {"role": "tool", "tool_call_id": call.id, "content": observation}
+                messages.append(raw)
+                append_message(session, turn, raw)
+        raise HTTPException(status_code=502, detail="问答模型未在限定轮次内完成回答")
+    finally:
+        if not turn.finished:
+            fail_turn(session, turn)
 
 
 @agent_router.post("/answer/stream")
@@ -93,10 +111,44 @@ async def agentanswer_stream(
 ) -> StreamingResponse:
     if getattr(request.app.state, "llm_client", None) is None:
         raise HTTPException(status_code=503, detail="问答模型尚未配置")
+    turn = begin_turn(session, current_user, payload, STREAM_SYSTEM_PROMPT)
     return StreamingResponse(
-        stream_agent_answer(payload, request, session, current_user),
+        stream_agent_answer(payload, request, session, current_user, turn),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@agent_router.get("/conversations", response_model=ApiResponse[list[ConversationSummary]])
+def conversation_list(session: Database, current_user: User = Depends(get_current_user)):
+    rows = session.scalars(
+        select(Conversation)
+        .where(
+            Conversation.user_id == current_user.id,
+            Conversation.tenant_id == current_user.tenant_id,
+        )
+        .order_by(Conversation.updated_at.desc())
+        .limit(100)
+    ).all()
+    return ApiResponse(data=[ConversationSummary.model_validate(row) for row in rows])
+
+
+@agent_router.get(
+    "/conversations/{conversation_id}", response_model=ApiResponse[ConversationDetail]
+)
+def conversation_detail(
+    conversation_id: str,
+    session: Database,
+    current_user: User = Depends(get_current_user),
+):
+    row = owned_conversation(session, current_user, conversation_id)
+    return ApiResponse(
+        data=ConversationDetail(
+            **ConversationSummary.model_validate(row).model_dump(),
+            messages=[
+                SavedChatMessage.model_validate(item) for item in saved_messages(session, row.id)
+            ],
+        )
     )
 
 
@@ -117,7 +169,9 @@ def agenttickets(
 
 @ticket_router.get("", response_model=ApiResponse[list[agentticketsResult]])
 def ticket_list(session: Database, current_user: User = Depends(get_current_user)):
-    return ApiResponse(data=[agentticketsResult.model_validate(row) for row in list_tickets(session, current_user)])
+    return ApiResponse(
+        data=[agentticketsResult.model_validate(row) for row in list_tickets(session, current_user)]
+    )
 
 
 @ticket_router.get("/{ticket_id}", response_model=ApiResponse[agentticketsResult])

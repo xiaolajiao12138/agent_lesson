@@ -7,6 +7,8 @@ import { consumeAnswerStream, type AnswerStreamEvent } from "../utils/answerStre
 import type {
   ChatAnswer,
   ChatInput,
+  ConversationDetail,
+  ConversationSummary,
   ListParams,
   LoginInput,
   LoginResult,
@@ -24,6 +26,8 @@ export const api = {
   login: (data: LoginInput): Promise<LoginResult> =>
     http.post<LoginResult>({ url: "/auth/login", data }, { withToken: false }),
   me: (): Promise<User> => http.get<User>({ url: "/auth/me" }),
+  conversations: (): Promise<ConversationSummary[]> => http.get({ url: '/agent/conversations' }),
+  conversation: (id: string): Promise<ConversationDetail> => http.get({ url: `/agent/conversations/${idPath(id)}` }),
   createOrder: (data: { order: string; money: string }) =>
     http.post<Result<null>>({ url: "/order/create", data }, { returnEnvelope: true }),
   orders: (params: ListParams = {}): Promise<OrderListPage> =>

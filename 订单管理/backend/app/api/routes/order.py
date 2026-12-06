@@ -89,3 +89,12 @@ def create_order(
         data=None,
         message=f"订单 {sub_order} 创建成功",
     )
+
+
+@order_router.post("/detail", response_model=ApiResponse[None])
+def order_detail(payload: OrderInput) -> ApiResponse[None]:
+    """订单详情接口，暂未实现"""
+    return ApiResponse(
+        data=None,
+        message="订单详情接口暂未实现",
+    )

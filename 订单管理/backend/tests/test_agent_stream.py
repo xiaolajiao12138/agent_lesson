@@ -86,7 +86,7 @@ def seed(client):
         user.access_token = "token"
         session.add(Order(
             id="mine", order="NO-001", username="customer", role="customer", money="100",
-            status="paid",
+            status="paid", created_at="2026-12-04T00:00:00Z",
         ))
 
 
@@ -114,10 +114,32 @@ def test_stream_hides_metadata_and_yields_text_deltas(tmp_path, monkeypatch):
         seed(client)
         received = events(request_stream(client))
     assert "".join(data["content"] for name, data in received if name == "delta") == "你好，可以帮你查询订单。"
-    assert received[-1] == ("done", {
+    assert received[-1][0] == "done"
+    assert {key: received[-1][1][key] for key in ("route", "order_id", "message")} == {
         "route": "answer", "order_id": None, "message": "你好，可以帮你查询订单。"
-    })
+    }
+    assert received[-1][1]["conversation_id"]
     assert stream.closed
+
+
+def test_json_mode_stream_yields_message_without_showing_json(tmp_path, monkeypatch):
+    stream = FakeStream(
+        chunk('{"route":"answer","message":"你好'),
+        chunk('\\n订单咨询'),
+        chunk('","order_id":null}'),
+    )
+    with client_for(tmp_path, monkeypatch, FakeLLM(stream)) as client:
+        seed(client)
+        received = events(request_stream(client))
+        text = "".join(data["content"] for name, data in received if name == "delta")
+        assert text == "你好\n订单咨询"
+        assert received[-1][0] == "done"
+        cid = received[-1][1]["conversation_id"]
+        detail = client.get(
+            f"/api/agent/conversations/{cid}", headers={"Authorization": "Bearer token"},
+        ).json()["data"]
+        assert detail["messages"][-1]["message"] == text
+        assert detail["messages"][-1]["status"] == "complete"
 
 
 def test_order_list_still_returns_when_model_fails(tmp_path, monkeypatch):
@@ -145,7 +167,7 @@ def test_fragmented_tool_arguments_survive_the_next_model_turn(tmp_path, monkeyp
         received = events(request_stream(client))
     assert received[-1][1]["order_id"] == "mine"
     messages = llm.requests[1]["messages"]
-    assert [item["role"] for item in messages] == ["system", "user", "assistant", "tool"]
+    assert [item["role"] for item in messages] == ["system", "user", "system", "assistant", "tool"]
     assert messages[-1]["tool_call_id"] == "call_1"
     assert json.loads(messages[-1]["content"])["orders"][0]["id"] == "mine"
     assert first.closed and final.closed

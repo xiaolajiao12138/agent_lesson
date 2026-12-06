@@ -8,10 +8,16 @@ from fastapi import Request
 from openai import OpenAIError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
+from anyio import CancelScope
 
 from ..models.user import User
 from ..schemas.agent import AgentInput, AgentResult, StreamAnswerMetadata
-from .agent import MAX_AGENT_TURNS, ORDER_TOOL, STREAM_SYSTEM_PROMPT, execute_order_tool, lookup_orders
+from .agent import (
+    MAX_AGENT_TURNS, ORDER_TOOL, STREAM_FORMAT_RULE, STREAM_SYSTEM_PROMPT,
+    execute_order_tool, lookup_orders,
+)
+from .conversations import ChatTurn, append_message, complete_turn, fail_turn
+from .json_stream import partial_message
 
 logger = logging.getLogger(__name__)
 
@@ -21,16 +27,25 @@ def sse(event: str, data: dict) -> str:
 
 
 async def stream_agent_answer(
-    payload: AgentInput, request: Request, session: Session, current_user: User
+    payload: AgentInput, request: Request, session: Session, current_user: User,
+    turn: ChatTurn | None = None,
 ) -> AsyncIterator[str]:
-    messages = [
+    messages = turn.messages if turn is not None else [
         {"role": "system", "content": STREAM_SYSTEM_PROMPT},
         *[item.model_dump() for item in payload.history],
         {"role": "user", "content": payload.message},
     ]
     visible_ids: set[str] = set()
     last_orders = None
+    partial_text = ""
     try:
+        # 历史可能要求“只回复某几个字”，本轮再次明确机器读取的输出格式。
+        format_message = {"role": "system", "content": STREAM_FORMAT_RULE}
+        messages.append(format_message)
+        if turn is not None:
+            await run_in_threadpool(append_message, session, turn, format_message)
+        if turn is not None:
+            yield sse("conversation", {"id": turn.conversation_id, "title": turn.title})
         for _ in range(MAX_AGENT_TURNS):
             yield sse("status", {"message": "正在处理你的问题"})
             stream = await request.app.state.llm_client.chat.completions.create(
@@ -39,12 +54,15 @@ async def stream_agent_answer(
                 tools=ORDER_TOOL,
                 tool_choice="auto",
                 stream=True,
+                response_format={"type": "json_object"},
             )
             calls: dict[int, dict] = {}
             header = ""
             text = ""
             metadata = None
             finish_reason = None
+            raw_output = ""
+            json_mode = False
             async with stream:
                 async for chunk in stream:
                     if await request.is_disconnected():
@@ -65,28 +83,53 @@ async def stream_agent_answer(
                             call["function"]["arguments"] += part.function.arguments or ""
                     if delta.content and not calls:
                         fragment = delta.content
+                        raw_output += fragment
+                        if len(raw_output) > 20000:
+                            raise ValueError("回答过长")
+                        decoded = partial_message(raw_output)
+                        if decoded is not None:
+                            json_mode = True
+                            fragment = decoded[len(text):]
+                            if len(decoded) > 2000:
+                                raise ValueError("回答正文过长")
+                            text = decoded
+                            partial_text = text
+                            if fragment:
+                                yield sse("delta", {"content": fragment})
+                            continue
+                        if json_mode:
+                            continue
                         if metadata is None:
-                            header += fragment
+                            header = (header + fragment).lstrip("\r\n")
                             if "\n" not in header:
                                 if len(header) > 512:
                                     raise ValueError("回答元信息过长")
                                 continue
                             first_line, fragment = header.split("\n", 1)
-                            metadata = StreamAnswerMetadata.model_validate_json(first_line)
+                            try:
+                                metadata = StreamAnswerMetadata.model_validate_json(first_line)
+                            except ValueError:
+                                # 完整 JSON 对象可以跨行；等待 message 字段及最终 JSON 校验。
+                                if first_line.lstrip().startswith("{"):
+                                    continue
+                                raise
                             if metadata.order_id is not None and metadata.order_id not in visible_ids:
                                 raise ValueError("未经核实的订单")
                         if len(text) + len(fragment) > 2000:
                             raise ValueError("回答正文过长")
                         text += fragment
+                        partial_text = text
                         if fragment:
                             yield sse("delta", {"content": fragment})
             if calls:
                 if finish_reason not in {"tool_calls", "stop"}:
                     raise ValueError("工具参数未完整返回")
-                if metadata is not None:
+                if metadata is not None or json_mode:
                     raise ValueError("模型同时输出了答案与工具调用")
                 tool_calls = [calls[index] for index in sorted(calls)]
                 messages.append({"role": "assistant", "tool_calls": tool_calls})
+                if turn is not None:
+                    await run_in_threadpool(append_message, session, turn, messages[-1])
                 for call in tool_calls:
                     yield sse("status", {"message": "正在查询订单"})
                     observation, ids = await run_in_threadpool(
@@ -103,10 +146,21 @@ async def stream_agent_answer(
                     messages.append({
                         "role": "tool", "tool_call_id": call["id"], "content": observation,
                     })
+                    if turn is not None:
+                        await run_in_threadpool(append_message, session, turn, messages[-1])
                 continue
-            if metadata is None or finish_reason != "stop":
+            if finish_reason != "stop":
                 raise ValueError("模型未返回有效答案")
-            result = AgentResult(message=text, **metadata.model_dump())
+            if json_mode or (metadata is None and raw_output.lstrip().startswith("{")):
+                result = AgentResult.model_validate_json(raw_output)
+                if result.order_id is not None and result.order_id not in visible_ids:
+                    raise ValueError("未经核实的订单")
+            elif metadata is not None:
+                result = AgentResult(message=text, **metadata.model_dump())
+            else:
+                raise ValueError("模型未返回有效答案")
+            if turn is not None:
+                result = await run_in_threadpool(complete_turn, session, turn, result)
             yield sse("done", result.model_dump())
             return
         raise ValueError("问答模型未在限定轮次内完成回答")
@@ -130,6 +184,8 @@ async def stream_agent_answer(
                 route="answer",
                 message=f"模型暂时不可用，以下是系统查到的订单数据：\n{details}"[:2000],
             )
+            if turn is not None:
+                result = await run_in_threadpool(complete_turn, session, turn, result)
             yield sse("done", result.model_dump())
             return
         yield sse("error", {"code": 502, "message": "问答模型暂时不可用，请重试"})
@@ -139,3 +195,10 @@ async def stream_agent_answer(
     except Exception:
         logger.exception("流式问答处理失败")
         yield sse("error", {"code": 500, "message": "问答服务发生错误，请重试"})
+    finally:
+        if turn is not None and not turn.finished:
+            # 浏览器断开也保留问题与已生成文字，并释放当前会话的回答锁。
+            with CancelScope(shield=True):
+                await run_in_threadpool(
+                    fail_turn, session, turn, partial_text, "回答中断或生成失败", "interrupted",
+                )

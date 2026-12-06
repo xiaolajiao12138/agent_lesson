@@ -14,6 +14,14 @@ function streamOf(text: string, chunkSize = 1) {
 const event = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 
 describe('客服流式响应', () => {
+  it('先接收服务端会话编号，后续问题可复用同一会话', async () => {
+    const received: AnswerStreamEvent[] = [];
+    const answer = { route: 'answer', message: '你好', order_id: null, conversation_id: 'chat-1', title: '问候' };
+    await consumeAnswerStream(streamOf(
+      event('conversation', { id: 'chat-1', title: '问候' }) + event('done', answer),
+    ), value => received.push(value));
+    expect(received).toEqual([{ type: 'conversation', id: 'chat-1', title: '问候' }]);
+  });
   it('中文跨网络分片时不乱码，并区分状态、正文和完成事件', async () => {
     const received: AnswerStreamEvent[] = [];
     const answer = { route: 'transfer', message: '你好，请转人工。', order_id: null };

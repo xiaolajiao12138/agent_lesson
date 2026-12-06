@@ -2,12 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createMemoryHistory, createRouter } from 'vue-router';
+import { createPinia, setActivePinia } from 'pinia';
 import AppLayout from '../src/layouts/AppLayout.vue';
 import OrdersView from '../src/views/OrdersView.vue';
 import ApprovalsView from '../src/views/ApprovalsView.vue';
 import ChatView from '../src/views/ChatView.vue';
 
-const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), tickets: vi.fn(), ticket: vi.fn(), answerStream: vi.fn() }));
+const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), tickets: vi.fn(), ticket: vi.fn(), answerStream: vi.fn(), conversations: vi.fn(), conversation: vi.fn() }));
 vi.mock('../src/api', () => ({ api: backend }));
 vi.mock('../src/stores/auth', () => ({ auth: { user: { id: 'admin-1', name: '测试管理员', role: 'admin' } }, logout: vi.fn() }));
 vi.mock('../src/stores/notice', () => ({ notify: vi.fn(), showError: vi.fn() }));
@@ -18,6 +19,8 @@ const ticket = { id: 'ticket-1', code: 'TICKET-001', order_id: null, customer_id
 const wrappers: VueWrapper[] = [];
 beforeEach(() => {
   vi.clearAllMocks();
+  setActivePinia(createPinia());
+  backend.conversations.mockResolvedValue([]);
   backend.orders.mockResolvedValue({ item: [{ id: order.id, order: order.order_no, username: "customer-account", role: "customer", money: "9.00", status: "paid" }], total: 10, page: 1, page_size: 8 });
   backend.order.mockResolvedValue(order);
   backend.tickets.mockResolvedValue([ticket]);
@@ -61,7 +64,7 @@ describe('迁移后的页面操作', () => {
     await wrapper.get('textarea[aria-label="输入你的问题"]').setValue('订单什么时候发货');
     await wrapper.get('form').trigger('submit'); await flushPromises();
     expect(backend.answerStream).toHaveBeenCalledExactlyOnceWith(
-      { message: '订单什么时候发货', history: [] }, expect.any(Function), expect.any(AbortSignal),
+      { message: '订单什么时候发货', history: [], conversation_id: null }, expect.any(Function), expect.any(AbortSignal),
     );
     expect(wrapper.text()).toContain('后端返回的订单答复');
     expect(wrapper.get('.answer-card').attributes('aria-busy')).toBe('false');

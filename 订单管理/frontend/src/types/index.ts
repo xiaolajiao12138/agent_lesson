@@ -16,5 +16,9 @@ export interface TicketEvent { actor: string; action: string; note: string; crea
 export interface Ticket { id: string; code: string; order_id: string | null; customer_id: string; customer_name: string; question: string; status: ReviewStatus; version: number; created_at: string; events: TicketEvent[] }
 export interface TransferInput { question: string; order_id: string | null }
 export interface ReviewInput { decision: 'approved' | 'rejected'; note: string; version: number }
-export interface ChatInput { message: string; history: { role: 'user' | 'assistant'; content: string }[] }
-export interface ChatAnswer { route: 'answer' | 'transfer'; message: string; order_id?: string | null }
+export interface ChatInput { message: string; history: { role: 'user' | 'assistant'; content: string }[]; conversation_id?: string | null }
+export interface ChatAnswer { route: 'answer' | 'transfer'; message: string; order_id?: string | null; conversation_id?: string | null; title?: string | null }
+export interface ConversationSummary { id: string; title: string; created_at: string; updated_at: string }
+export interface SavedChatMessage { id: number; role: 'system' | 'user' | 'assistant' | 'tool'; message: string; content: { answer?: Pick<ChatAnswer, 'route' | 'order_id'>; error?: string; [key: string]: unknown }; status: 'pending' | 'complete' | 'failed' | 'interrupted'; created_at: string }
+export interface ConversationDetail extends ConversationSummary { messages: SavedChatMessage[] }
+export interface ChatViewMessage { id: string; role: 'user' | 'assistant'; content: string; route?: ChatAnswer['route']; ticket?: Ticket; order_id?: string | null; question?: string; error?: boolean; errorText?: string; streaming?: boolean; progress?: string }

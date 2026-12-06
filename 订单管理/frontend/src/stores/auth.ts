@@ -1,6 +1,8 @@
 /** 角色用于页面导航。真实数据权限必须由你编写的 Python 后端再次校验。 */
 import { reactive } from 'vue';
 import { api } from '../api';
+import { useChatStore } from './chat';
+import { pinia } from './pinia';
 import { clearToken, getToken, setToken, removeLegacyPreviewData } from '../utils/token';
 import type { LoginInput, User } from '../types';
 // 在读取缓存身份之前，移除旧版体验登录和历史数据。
@@ -22,4 +24,4 @@ export async function ensureProfile() {
     localStorage.setItem(key, JSON.stringify(auth.user));
   }
 }
-export function logout() { clearToken(); auth.user = null; auth.validated = false; localStorage.removeItem(key); }
+export function logout() { useChatStore(pinia).clear(); clearToken(); auth.user = null; auth.validated = false; localStorage.removeItem(key); }
