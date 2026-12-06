@@ -151,6 +151,7 @@ def test_agent_sends_tool_results_once_and_only_own_orders(tmp_path, monkeypatch
             "order_id": "mine",
         }
         assert response.json()["data"]["conversation_id"]
+        assert "response_format" not in llm.chat.completions.requests[0]
         tools = llm.chat.completions.requests[0]["tools"]
         assert tools[0]["function"]["name"] == "lookup_orders"
         parameters = tools[0]["function"]["parameters"]

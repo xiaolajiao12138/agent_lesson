@@ -4,17 +4,21 @@ import json
 import logging
 from collections.abc import AsyncIterator
 
+from anyio import CancelScope
 from fastapi import Request
 from openai import OpenAIError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
-from anyio import CancelScope
 
 from ..models.user import User
 from ..schemas.agent import AgentInput, AgentResult, StreamAnswerMetadata
 from .agent import (
-    MAX_AGENT_TURNS, ORDER_TOOL, STREAM_FORMAT_RULE, STREAM_SYSTEM_PROMPT,
-    execute_order_tool, lookup_orders,
+    MAX_AGENT_TURNS,
+    ORDER_TOOL,
+    STREAM_FORMAT_RULE,
+    STREAM_SYSTEM_PROMPT,
+    execute_order_tool,
+    lookup_orders,
 )
 from .conversations import ChatTurn, append_message, complete_turn, fail_turn
 from .json_stream import partial_message
@@ -27,14 +31,21 @@ def sse(event: str, data: dict) -> str:
 
 
 async def stream_agent_answer(
-    payload: AgentInput, request: Request, session: Session, current_user: User,
+    payload: AgentInput,
+    request: Request,
+    session: Session,
+    current_user: User,
     turn: ChatTurn | None = None,
 ) -> AsyncIterator[str]:
-    messages = turn.messages if turn is not None else [
-        {"role": "system", "content": STREAM_SYSTEM_PROMPT},
-        *[item.model_dump() for item in payload.history],
-        {"role": "user", "content": payload.message},
-    ]
+    messages = (
+        turn.messages
+        if turn is not None
+        else [
+            {"role": "system", "content": STREAM_SYSTEM_PROMPT},
+            *[item.model_dump() for item in payload.history],
+            {"role": "user", "content": payload.message},
+        ]
+    )
     visible_ids: set[str] = set()
     last_orders = None
     partial_text = ""
@@ -54,7 +65,6 @@ async def stream_agent_answer(
                 tools=ORDER_TOOL,
                 tool_choice="auto",
                 stream=True,
-                response_format={"type": "json_object"},
             )
             calls: dict[int, dict] = {}
             header = ""
@@ -74,7 +84,11 @@ async def stream_agent_answer(
                     for part in delta.tool_calls or []:
                         call = calls.setdefault(
                             part.index,
-                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                            {
+                                "id": "",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
                         )
                         if part.id:
                             call["id"] = part.id
@@ -89,7 +103,7 @@ async def stream_agent_answer(
                         decoded = partial_message(raw_output)
                         if decoded is not None:
                             json_mode = True
-                            fragment = decoded[len(text):]
+                            fragment = decoded[len(text) :]
                             if len(decoded) > 2000:
                                 raise ValueError("回答正文过长")
                             text = decoded
@@ -113,7 +127,10 @@ async def stream_agent_answer(
                                 if first_line.lstrip().startswith("{"):
                                     continue
                                 raise
-                            if metadata.order_id is not None and metadata.order_id not in visible_ids:
+                            if (
+                                metadata.order_id is not None
+                                and metadata.order_id not in visible_ids
+                            ):
                                 raise ValueError("未经核实的订单")
                         if len(text) + len(fragment) > 2000:
                             raise ValueError("回答正文过长")
@@ -143,9 +160,13 @@ async def stream_agent_answer(
                     tool_result = json.loads(observation)
                     if "orders" in tool_result:
                         last_orders = tool_result
-                    messages.append({
-                        "role": "tool", "tool_call_id": call["id"], "content": observation,
-                    })
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": observation,
+                        }
+                    )
                     if turn is not None:
                         await run_in_threadpool(append_message, session, turn, messages[-1])
                 continue
@@ -167,15 +188,16 @@ async def stream_agent_answer(
     except OpenAIError as error:
         logger.exception("流式问答模型请求失败 (%s)", type(error).__name__)
         if last_orders is None and payload.message.strip().rstrip("。！!?？") in {
-            "查询我的订单", "查一下我的订单", "查看我的订单",
+            "查询我的订单",
+            "查一下我的订单",
+            "查看我的订单",
         }:
             observation, _ = await run_in_threadpool(lookup_orders, session, current_user, None)
             last_orders = json.loads(observation)
         if last_orders is not None:
             orders = last_orders["orders"]
             lines = [
-                f"{row['order_no']}｜{row['status_label']}｜金额 {row['amount']}"
-                for row in orders
+                f"{row['order_no']}｜{row['status_label']}｜金额 {row['amount']}" for row in orders
             ]
             details = "\n".join(lines) if lines else "当前查询没有匹配的订单。"
             if last_orders["truncated"]:
@@ -200,5 +222,10 @@ async def stream_agent_answer(
             # 浏览器断开也保留问题与已生成文字，并释放当前会话的回答锁。
             with CancelScope(shield=True):
                 await run_in_threadpool(
-                    fail_turn, session, turn, partial_text, "回答中断或生成失败", "interrupted",
+                    fail_turn,
+                    session,
+                    turn,
+                    partial_text,
+                    "回答中断或生成失败",
+                    "interrupted",
                 )

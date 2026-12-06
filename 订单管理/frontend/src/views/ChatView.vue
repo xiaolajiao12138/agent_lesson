@@ -27,7 +27,8 @@ const chatOwnerTenantId = auth.user?.tenant_id;
 let conversationGeneration = 0,
   mounted = true;
 let pageVisible = true,
-  cachedScrollTop = 0;
+  cachedScrollTop = 0,
+  cachedScrollHeight = 0;
 let answerController: AbortController | null = null;
 const isActive = (generation: number) =>
   mounted &&
@@ -37,13 +38,34 @@ const isActive = (generation: number) =>
 // KeepAlive 切页只停用组件，保留消息并继续接收流；真正卸载时才取消请求。
 onDeactivated(() => {
   pageVisible = false;
-  cachedScrollTop = scroller.value?.scrollTop ?? 0;
+  if (scroller.value) {
+    cachedScrollTop = scroller.value.scrollTop;
+    cachedScrollHeight = scroller.value.scrollHeight;
+  }
   showTransfer.value = false;
 });
 onActivated(async () => {
   pageVisible = true;
   await nextTick();
-  if (pageVisible && scroller.value) scroller.value.scrollTop = cachedScrollTop;
+  // 等待 NCard 等子组件完成过渡/布局后再滚动，避免位置不准
+  setTimeout(() => {
+    if (!pageVisible || !scroller.value) return;
+    const el = scroller.value;
+    const newHeight = el.scrollHeight;
+    const client = el.clientHeight;
+    const wasNearBottom =
+      cachedScrollHeight - cachedScrollTop - client < 40;
+    if (wasNearBottom) {
+      // 切页前在底部附近（用户看的是最新消息），回来也滚到底
+      el.scrollTop = newHeight;
+    } else if (newHeight > cachedScrollHeight) {
+      // 切页期间有新内容追加到了底部，保持相对位置
+      el.scrollTop = cachedScrollTop + (newHeight - cachedScrollHeight);
+    } else {
+      // 无新内容，恢复原位置
+      el.scrollTop = cachedScrollTop;
+    }
+  }, 0);
 });
 onBeforeUnmount(() => {
   mounted = false;
@@ -57,11 +79,16 @@ const suggestions = [
 ];
 async function scrollBottom() {
   await nextTick();
-  if (!pageVisible || !mounted) return;
-  scroller.value?.scrollTo({
-    top: scroller.value.scrollHeight,
-    behavior: "smooth",
-  });
+  if (!pageVisible || !mounted || !scroller.value) return;
+  // 延迟一帧确保 NCard 等子组件完成布局，再滚到最新位置
+  setTimeout(() => {
+    if (!pageVisible || !mounted || !scroller.value) return;
+    const el = scroller.value;
+    el.scrollTop = el.scrollHeight;
+    // 同步缓存，避免下次 onDeactivated 读到过期值
+    cachedScrollTop = el.scrollTop;
+    cachedScrollHeight = el.scrollHeight;
+  }, 0);
 }
 onMounted(async () => {
   try {
@@ -210,11 +237,14 @@ function resetChat() {
   showTransfer.value = false;
   transferring.value = false;
   cachedScrollTop = 0;
+  cachedScrollHeight = 0;
 }
 
 async function selectConversation(id: string) {
   ++conversationGeneration;
   showTransfer.value = false;
+  cachedScrollTop = 0;
+  cachedScrollHeight = 0;
   try {
     await chat.selectConversation(id);
     cachedScrollTop = 0;

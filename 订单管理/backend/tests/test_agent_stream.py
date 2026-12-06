@@ -166,6 +166,7 @@ def test_fragmented_tool_arguments_survive_the_next_model_turn(tmp_path, monkeyp
         seed(client)
         received = events(request_stream(client))
     assert received[-1][1]["order_id"] == "mine"
+    assert "response_format" not in llm.requests[0]
     messages = llm.requests[1]["messages"]
     assert [item["role"] for item in messages] == ["system", "user", "system", "assistant", "tool"]
     assert messages[-1]["tool_call_id"] == "call_1"

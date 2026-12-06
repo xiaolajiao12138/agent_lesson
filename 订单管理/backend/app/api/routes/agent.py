@@ -69,7 +69,6 @@ async def agentanswer(
                     messages=messages,
                     tools=ORDER_TOOL,
                     tool_choice="auto",
-                    response_format={"type": "json_object"},
                 )
             except OpenAIError:
                 logger.exception("订单客服模型请求失败")
