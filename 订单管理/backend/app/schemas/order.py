@@ -21,6 +21,13 @@ class OrderInput(BaseModel):
     money: str = Field(description="订单金额", default=0)
 
 
+class OrderUpdateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(description="数据ID")
+    money: str = Field(description="订单金额", default=0)
+    status: str = Field(description="订单状态", max_length=32)
+
+
 class OrderResult(BaseModel):
     item: list
     total: int

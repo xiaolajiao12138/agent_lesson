@@ -92,9 +92,9 @@ class DashorderArgs(BaseModel):
 class agentticketsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    order_id: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
-    ] | None = Field(default=None, description="关联订单的主键 ID；可不关联订单")
+    order_id: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] | None
+    ) = Field(default=None, description="关联订单的主键 ID；可不关联订单")
     question: ChatText = Field(description="用户的问题描述")
 
 
@@ -124,3 +124,8 @@ class agentticketsResult(BaseModel):
     def restore_utc(cls, value: datetime) -> datetime:
         # 创建时间统一按 UTC 写入；SQLite 读取 DateTime 时不会保留 tzinfo。
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+class approveInput(BaseModel):
+    reject_reason: str = Field(description="驳回原因")
+    ticket_id: str = Field(description="工单 ID")

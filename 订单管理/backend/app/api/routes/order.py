@@ -8,7 +8,7 @@ from ...db import Database
 from ...models.order import Order
 from ...models.user import User
 from ...schemas.base import ApiResponse
-from ...schemas.order import OrderInput, OrderResult
+from ...schemas.order import OrderInput, OrderResult, OrderUpdateInput
 from .auth import get_current_user
 
 order_router = APIRouter(prefix="/order", tags=["订单列表"])
@@ -97,4 +97,28 @@ def order_detail(payload: OrderInput) -> ApiResponse[None]:
     return ApiResponse(
         data=None,
         message="订单详情接口暂未实现",
+    )
+
+
+@order_router.post("/update", response_model=ApiResponse[None])
+def update_order(
+    payload: OrderUpdateInput, session: Database, current_user: User = Depends(get_current_user)
+) -> ApiResponse[None]:
+    """更新订单状态"""
+    update_id = payload.id.strip()
+    update_money = payload.money.strip()
+    if not update_money:
+        raise HTTPException(status_code=422, detail="订单金额不能为空")
+    # 检查订单号是否存在
+    existing_order = session.scalar(
+        select(Order).filter_by(id=update_id, username=current_user.username)
+    )
+    if not existing_order:
+        raise HTTPException(status_code=200, detail="订单号不存在")
+    existing_order.money = update_money
+    existing_order.status = payload.status
+    session.commit()
+    return ApiResponse(
+        data=None,
+        message=f"订单 {update_id} 更新成功",
     )

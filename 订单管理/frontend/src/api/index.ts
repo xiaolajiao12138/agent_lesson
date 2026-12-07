@@ -30,6 +30,8 @@ export const api = {
   conversation: (id: string): Promise<ConversationDetail> => http.get({ url: `/agent/conversations/${idPath(id)}` }),
   createOrder: (data: { order: string; money: string }) =>
     http.post<Result<null>>({ url: "/order/create", data }, { returnEnvelope: true }),
+  updateOrder: (data: { id: string; money: string; status: string }) =>
+    http.post<Result<null>>({ url: "/order/update", data }, { returnEnvelope: true }),
   orders: (params: ListParams = {}): Promise<OrderListPage> =>
     http.post<OrderListPage>({
       url: "/order/list",
@@ -57,6 +59,6 @@ export const api = {
     http.get<Ticket | null>({ url: `/tickets/${idPath(id)}` }),
   approvals: (params: ListParams = {}): Promise<Page<Ticket>> =>
     http.get<Page<Ticket>>({ url: "/approvals", params }),
-  review: (id: string, data: ReviewInput): Promise<Ticket> =>
-    http.post<Ticket>({ url: `/tickets/${idPath(id)}/review`, data }),
+  review: (data: ReviewInput): Promise<Ticket> =>
+    http.post<Ticket>({ url: "/tickets/review", data }),
 };

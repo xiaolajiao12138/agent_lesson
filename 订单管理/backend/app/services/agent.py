@@ -33,6 +33,10 @@ AGENT_RULES = (
     "回答订单状态时使用工具返回的 status_label。需要物流明细时说明无法核实，并将 route 设为 transfer。"
     "需要人工处理退换货、退款或无法解决的问题时将 route 设为 transfer，其余设为 answer。"
     "只有工具结果中真实存在的订单 ID 才能填写 order_id，否则为 null。"
+    "用户明确要求转人工、提交工单或请客服跟进时，将 route 设为 transfer。"
+    "需要建单时，简要复述用户的问题，并提示用户点击转人工提交申请；未关联订单也可提交工单。"
+    "工单由用户确认提交后创建。不要声称已经建单或审批，也不要编造工单编号、审批状态或处理结果。"
+    "用户查询已有工单时，提示其使用工单编号在审批中心查看处理进度。"
 )
 SYSTEM_PROMPT = AGENT_RULES + (
     '最终仅输出 JSON 对象：{"route":"answer 或 transfer","message":"给用户的回答","order_id":null}。'

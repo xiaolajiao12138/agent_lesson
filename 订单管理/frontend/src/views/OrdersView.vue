@@ -25,14 +25,31 @@ import Icon from "../components/Icon.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import Modal from "../components/Modal.vue";
 const creating = ref(false);
+const editing = ref<OrderListRow | null>(null);
+const editStatus = ref("");
+const editableStatuses = computed(() =>
+  Object.entries(orderLabels).map(([value, label]) => ({ value, label })),
+);
 const submitting = ref(false);
 const orderNo = ref("");
 const amount = ref("");
 const createError = ref("");
 
 function openCreate() {
+  editing.value = null;
   orderNo.value = "";
   amount.value = "";
+  createError.value = "";
+  creating.value = true;
+}
+
+function openEdit(row: OrderListRow) {
+  editing.value = row;
+  orderNo.value = row.order;
+  amount.value = row.money;
+  editStatus.value =
+    editableStatuses.value.find((option) => option.label === row.status)
+      ?.value ?? row.status;
   createError.value = "";
   creating.value = true;
 }
@@ -52,14 +69,24 @@ async function submitOrder() {
   submitting.value = true;
   createError.value = "";
   try {
-    const { message } = await api.createOrder({ order, money });
+    const target = editing.value;
+    const { message } = target
+      ? await api.updateOrder({
+          id: target.id,
+          money,
+          status: editStatus.value,
+        })
+      : await api.createOrder({ order, money });
     creating.value = false;
     notify(message);
-    resetFilters();
+    if (target) await load(result.value.page);
+    else resetFilters();
   } catch (error) {
     createError.value =
       error instanceof Error && "code" in error && error.code === 404
-        ? "创建订单接口尚未接入"
+        ? editing.value
+          ? "未找到修改接口或订单，修改未保存"
+          : "创建订单接口尚未接入"
         : error instanceof Error
           ? error.message
           : "提交失败，请重试";
@@ -119,7 +146,7 @@ onMounted(() => load());
 // Naive UI 表格只负责展示当前页，筛选与翻页仍然请求真实后端。
 const statusOptions = computed(() => [
   { label: "全部订单状态", value: "" },
-  ...Object.entries(orderLabels).map(([value, label]) => ({ label, value })),
+  ...editableStatuses.value,
 ]);
 const columns: DataTableColumns<OrderListRow> = [
   { title: "订单号", key: "order" },
@@ -134,17 +161,26 @@ const columns: DataTableColumns<OrderListRow> = [
     title: "操作",
     key: "actions",
     render: (row) =>
-      h(
-        NButton,
-        {
-          text: true,
-          type: "primary",
-          onClick: () => {
-            selected.value = row;
-          },
-        },
-        { default: () => "查看详情" },
-      ),
+      h(NSpace, null, {
+        default: () => [
+          h(
+            NButton,
+            {
+              text: true,
+              type: "primary",
+              onClick: () => {
+                selected.value = row;
+              },
+            },
+            { default: () => "查看详情" },
+          ),
+          h(
+            NButton,
+            { text: true, type: "primary", onClick: () => openEdit(row) },
+            { default: () => "修改订单" },
+          ),
+        ],
+      }),
   },
 ];
 function resetFilters() {
@@ -270,7 +306,7 @@ function resetFilters() {
   </Modal>
   <Modal
     v-if="creating"
-    title="创建订单"
+    :title="editing ? '修改订单' : '创建订单'"
     :busy="submitting"
     @close="creating = false"
   >
@@ -278,6 +314,7 @@ function resetFilters() {
       <NFormItem label="订单号" required>
         <NInput
           v-model:value="orderNo"
+          :readonly="!!editing"
           :maxlength="16"
           placeholder="填写新订单号"
         />
@@ -289,12 +326,15 @@ function resetFilters() {
           :input-props="{ inputmode: 'decimal' }"
         />
       </NFormItem>
+      <NFormItem v-if="editing" label="订单状态" required>
+        <NSelect v-model:value="editStatus" :options="editableStatuses" />
+      </NFormItem>
       <NAlert v-if="createError" type="error">{{ createError }}</NAlert>
       <div class="modal-actions">
         <NButton :disabled="submitting" @click="creating = false">取消</NButton>
-        <NButton type="primary" attr-type="submit" :loading="submitting"
-          >提交订单</NButton
-        >
+        <NButton type="primary" attr-type="submit" :loading="submitting">{{
+          editing ? "保存修改" : "提交订单"
+        }}</NButton>
       </div>
     </NForm>
   </Modal>
