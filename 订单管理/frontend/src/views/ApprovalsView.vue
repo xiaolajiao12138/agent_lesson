@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
-import { NAlert, NAvatar, NButton, NEmpty, NForm, NInput, NTimeline, NTimelineItem } from "naive-ui";
+import { NAlert, NAvatar, NButton, NEmpty, NForm, NInput, NModal, NTimeline, NTimelineItem } from "naive-ui";
+import { auth } from "../stores/auth";
 import { api } from "../api";
 import type { Ticket } from "../types";
 import { dateTime, eventLabels } from "../utils/format";
@@ -34,6 +35,7 @@ async function load() {
     }
     const ticket = await api.ticket(id);
     if (current === generation) {
+      rows.value = ticket ? [ticket] : [];
       selected.value = ticket;
       notFound.value = ticket === null;
     }
@@ -48,6 +50,44 @@ async function load() {
     if (current === generation) loading.value = false;
   }
 }
+const reviewing = ref<Ticket | null>(null);
+const note = ref("");
+const busy = ref(false);
+const reviewError = ref("");
+
+function openReview(ticket: Ticket) {
+  reviewing.value = ticket;
+  note.value = "";
+  reviewError.value = "";
+}
+
+async function submitReview(decision: "approved" | "rejected") {
+  const ticket = reviewing.value;
+  if (!ticket || busy.value) return;
+  const opinion = note.value.trim();
+  if (decision === "rejected" && !opinion) {
+    reviewError.value = "请填写驳回原因";
+    return;
+  }
+
+  busy.value = true;
+  reviewError.value = "";
+  try {
+    const updated = await api.review({
+      ticket_id: ticket.id,
+      reject_reason: decision === "rejected" ? opinion : "",
+    });
+    rows.value = rows.value.map(row => row.id === updated.id ? updated : row);
+    if (selected.value?.id === updated.id) selected.value = updated;
+    reviewing.value = null;
+  } catch (error) {
+    reviewError.value = error instanceof Error ? error.message : "审批失败，请重试";
+    if (error instanceof Error && "code" in error && error.code === 409) await load();
+  } finally {
+    busy.value = false;
+  }
+}
+
 onMounted(load);
 </script>
 
@@ -55,7 +95,7 @@ onMounted(load);
   <div class="page-heading">
     <div>
       <h1>审批中心</h1>
-      <p>输入转人工后获得的工单编号，查看申请详情和处理进度。</p>
+      <p>查看人工服务申请及审批进度。</p>
     </div>
   </div>
   <NForm class="approval-search" @submit.prevent="load">
@@ -65,12 +105,34 @@ onMounted(load);
   </NForm>
   <NAlert v-if="errorText" type="error">{{ errorText }}</NAlert>
   <p v-else-if="loading" role="status">正在查询工单…</p>
-  <ul v-if="rows.length" aria-label="工单列表">
-    <li v-for="row in rows" :key="row.id">
-      <NButton text @click="selected = row">{{ row.code }} · {{ row.question }}</NButton>
-      <StatusBadge :status="row.status" />
-    </li>
-  </ul>
+  <div v-if="rows.length" class="ticket-list">
+    <table aria-label="工单列表">
+      <thead><tr><th>工单编号</th><th>客户问题</th><th>申请人</th><th>提交时间</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody><tr v-for="row in rows" :key="row.id">
+        <td>{{ row.code }}</td><td>{{ row.question }}</td><td>{{ row.customer_name }}</td>
+        <td>{{ dateTime(row.created_at) }}</td><td><StatusBadge :status="row.status" /></td>
+        <td><NButton text @click="selected = row">详情</NButton>
+          <NButton v-if="auth.user?.role === 'admin' && row.status === 'pending_review'"
+            text type="primary" @click="openReview(row)">审批</NButton></td>
+      </tr></tbody>
+    </table>
+  </div>
+  <NModal :show="!!reviewing" preset="card" title="审批工单" style="width: min(460px, 94vw)"
+    :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy"
+    @update:show="show => { if (!show && !busy) reviewing = null }">
+    <template v-if="reviewing">
+      <small>{{ reviewing.code }}</small>
+      <p>{{ reviewing.question }}</p>
+      <label>驳回理由（驳回时必填）
+        <NInput v-model:value="note" type="textarea" :maxlength="1000" :disabled="busy" />
+      </label>
+      <NAlert v-if="reviewError" type="error">{{ reviewError }}</NAlert>
+      <div class="review-actions">
+        <NButton :disabled="busy" @click="submitReview('rejected')">驳回</NButton>
+        <NButton type="primary" :loading="busy" :disabled="busy" @click="submitReview('approved')">通过</NButton>
+      </div>
+    </template>
+  </NModal>
     <article v-if="selected" class="approval-detail">
       <header class="approval-detail-header">
         <div>
@@ -120,4 +182,12 @@ onMounted(load);
 
 <style scoped>
 .event-content { white-space: pre-wrap; }
+.ticket-list { overflow-x: auto; background: white; border-radius: 10px; margin: 16px 0; }
+table { border-collapse: collapse; width: 100%; min-width: 680px; text-align: left; }
+th, td { padding: 12px; border-bottom: 1px solid #e5e9ef; }
+th { background: #f7f9fc; }
+td:first-child, td:nth-child(2) { overflow-wrap: anywhere; max-width: 250px; }
+td:last-child { white-space: nowrap; }
+td button + button { margin-left: 12px; }
+.review-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 </style>

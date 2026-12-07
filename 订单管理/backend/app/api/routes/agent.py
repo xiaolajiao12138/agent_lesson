@@ -20,6 +20,7 @@ from ...schemas.agent import (
     SavedChatMessage,
     agentticketsInput,
     agentticketsResult,
+    approveInput,
 )
 from ...schemas.base import ApiResponse
 from ...services.agent import (
@@ -38,7 +39,7 @@ from ...services.conversations import (
     owned_conversation,
     saved_messages,
 )
-from ...services.tickets import create_ticket, list_tickets, read_ticket
+from ...services.tickets import approve_ticket, create_ticket, list_tickets, read_ticket
 from .auth import get_current_user
 
 agent_router = APIRouter(prefix="/agent", tags=["智能客服"])
@@ -184,3 +185,21 @@ def ticket_detail(
     if ticket is None:
         return ApiResponse(data=None)
     return ApiResponse(data=agentticketsResult.model_validate(ticket))
+
+
+# 审批接口
+@ticket_router.post("/review", response_model=ApiResponse[agentticketsResult])
+def approveticket(
+    payload: approveInput, session: Database, current_user: User = Depends(get_current_user)
+) -> ApiResponse[agentticketsResult]:
+    sub_reject_reason = payload.reject_reason.strip()
+    sub_ticket_id = payload.ticket_id.strip()
+    if not sub_ticket_id:
+        raise HTTPException(status_code=422, detail="ticket_id 不能为空")
+    # 如果拒绝原因为空，则认为是审批通过；否则认为是审批拒绝
+    if not sub_reject_reason:
+        return ApiResponse(data=approve_ticket(session, sub_ticket_id, True, None, current_user))
+    else:
+        return ApiResponse(
+            data=approve_ticket(session, sub_ticket_id, False, sub_reject_reason, current_user)
+        )

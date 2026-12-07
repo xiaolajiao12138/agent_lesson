@@ -62,12 +62,14 @@ def create_ticket(
         status="pending_review",
         version=1,
         created_at=created_at,
-        events=[{
-            "actor": user.name,
-            "action": "created",
-            "note": "客户提交人工服务申请",
-            "created_at": created_at.isoformat(),
-        }],
+        events=[
+            {
+                "actor": user.name,
+                "action": "created",
+                "note": "客户提交人工服务申请",
+                "created_at": created_at.isoformat(),
+            }
+        ],
         idempotency_key=idempotency_key,
     )
     try:
@@ -93,8 +95,53 @@ def visible_tickets(user: User):
 
 
 def list_tickets(session: Session, user: User):
-    return session.scalars(visible_tickets(user).order_by(Ticket.created_at.desc(), Ticket.id)).all()
+    return session.scalars(
+        visible_tickets(user).order_by(Ticket.created_at.desc(), Ticket.id)
+    ).all()
 
 
 def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket | None:
     return session.scalars(visible_tickets(user).where(Ticket.id == ticket_id)).one_or_none()
+
+
+def approve_ticket(
+    session: Session, ticket_id: str, approved: bool, reject_reason: str | None, user: User
+) -> Ticket:
+    """审批工单；拒绝时必须提供理由。"""
+    print(ticket_id, "测试")
+    ticket_query = select(Ticket).where(Ticket.id == ticket_id)
+    print(ticket_query)
+    # 只允许管理员审批工单，客户无权审批。
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="当前身份无权审批工单")
+    ticketid = session.scalars(ticket_query).one_or_none()
+    if ticketid is None:
+        raise HTTPException(status_code=404, detail="工单不存在")
+    if ticketid.status != "pending_review":
+        raise HTTPException(status_code=409, detail="工单已审批，无法重复审批")
+    if approved:
+        ticketid.status = "approved"
+        ticketid.events.append(
+            {
+                "actor": "admin",
+                "action": "approved",
+                "note": "工单审批通过",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    else:
+        ticketid.status = "rejected"
+        ticketid.events.append(
+            {
+                "actor": "admin",
+                "action": "rejected",
+                "note": f"工单审批拒绝，原因：{reject_reason}",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    try:
+        session.commit()
+    except Exception as e:
+        session.rollback()
+        raise HTTPException(status_code=500, detail=f"审批工单失败：{str(e)}")
+    return ticketid
