@@ -108,9 +108,7 @@ def approve_ticket(
     session: Session, ticket_id: str, approved: bool, reject_reason: str | None, user: User
 ) -> Ticket:
     """审批工单；拒绝时必须提供理由。"""
-    print(ticket_id, "测试")
     ticket_query = select(Ticket).where(Ticket.id == ticket_id)
-    print(ticket_query)
     # 只允许管理员审批工单，客户无权审批。
     if user.role != "admin":
         raise HTTPException(status_code=403, detail="当前身份无权审批工单")

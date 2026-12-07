@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from ..models.user import User
-from ..schemas.agent import AgentInput, AgentResult, StreamAnswerMetadata
+from ..schemas.agent import AgentInput, AgentResult
 from .agent import (
     MAX_AGENT_TURNS,
     ORDER_TOOL,
@@ -67,12 +67,9 @@ async def stream_agent_answer(
                 stream=True,
             )
             calls: dict[int, dict] = {}
-            header = ""
             text = ""
-            metadata = None
             finish_reason = None
             raw_output = ""
-            json_mode = False
             async with stream:
                 async for chunk in stream:
                     if await request.is_disconnected():
@@ -96,59 +93,32 @@ async def stream_agent_answer(
                             call["function"]["name"] += part.function.name or ""
                             call["function"]["arguments"] += part.function.arguments or ""
                     if delta.content and not calls:
-                        fragment = delta.content
-                        raw_output += fragment
+                        raw_output += delta.content
                         if len(raw_output) > 20000:
                             raise ValueError("回答过长")
+                        # 唯一合法格式：完整 JSON 对象。从中增量提取 message，
+                        # 不向页面推送原始 JSON；纯文本无法解析，等待最终统一严格校验。
                         decoded = partial_message(raw_output)
-                        if decoded is not None:
-                            json_mode = True
-                            fragment = decoded[len(text) :]
-                            if len(decoded) > 2000:
-                                raise ValueError("回答正文过长")
-                            text = decoded
-                            partial_text = text
-                            if fragment:
-                                yield sse("delta", {"content": fragment})
+                        if decoded is None:
                             continue
-                        if json_mode:
-                            continue
-                        if metadata is None:
-                            header = (header + fragment).lstrip("\r\n")
-                            if "\n" not in header:
-                                if len(header) > 512:
-                                    raise ValueError("回答元信息过长")
-                                continue
-                            first_line, fragment = header.split("\n", 1)
-                            try:
-                                metadata = StreamAnswerMetadata.model_validate_json(first_line)
-                            except ValueError:
-                                # 完整 JSON 对象可以跨行；等待 message 字段及最终 JSON 校验。
-                                if first_line.lstrip().startswith("{"):
-                                    continue
-                                raise
-                            if (
-                                metadata.order_id is not None
-                                and metadata.order_id not in visible_ids
-                            ):
-                                raise ValueError("未经核实的订单")
-                        if len(text) + len(fragment) > 2000:
+                        if len(decoded) > 2000:
                             raise ValueError("回答正文过长")
-                        text += fragment
+                        fragment = decoded[len(text):]
+                        text = decoded
                         partial_text = text
                         if fragment:
                             yield sse("delta", {"content": fragment})
             if calls:
                 if finish_reason not in {"tool_calls", "stop"}:
                     raise ValueError("工具参数未完整返回")
-                if metadata is not None or json_mode:
+                if raw_output.strip():
                     raise ValueError("模型同时输出了答案与工具调用")
                 tool_calls = [calls[index] for index in sorted(calls)]
                 messages.append({"role": "assistant", "tool_calls": tool_calls})
                 if turn is not None:
                     await run_in_threadpool(append_message, session, turn, messages[-1])
                 for call in tool_calls:
-                    yield sse("status", {"message": "正在查询订单"})
+                    yield sse("status", {"message": "正在查询"})
                     observation, ids = await run_in_threadpool(
                         execute_order_tool,
                         call["function"]["name"],
@@ -172,14 +142,10 @@ async def stream_agent_answer(
                 continue
             if finish_reason != "stop":
                 raise ValueError("模型未返回有效答案")
-            if json_mode or (metadata is None and raw_output.lstrip().startswith("{")):
-                result = AgentResult.model_validate_json(raw_output)
-                if result.order_id is not None and result.order_id not in visible_ids:
-                    raise ValueError("未经核实的订单")
-            elif metadata is not None:
-                result = AgentResult(message=text, **metadata.model_dump())
-            else:
-                raise ValueError("模型未返回有效答案")
+            # 严格校验：只能是完整 JSON 对象；纯文本或残缺 JSON 直接报错，不做兜底。
+            result = AgentResult.model_validate_json(raw_output)
+            if result.order_id is not None and result.order_id not in visible_ids:
+                raise ValueError("未经核实的订单")
             if turn is not None:
                 result = await run_in_threadpool(complete_turn, session, turn, result)
             yield sse("done", result.model_dump())

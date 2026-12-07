@@ -22,20 +22,14 @@ class AgentInput(BaseModel):
 
 
 class AgentResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # 完整 JSON 模式最终校验：允许额外字段（如 ticket_id），核心字段仍严格
+    model_config = ConfigDict(extra="ignore")
 
     route: Literal["answer", "transfer"]
     message: ChatText
     order_id: str | None = None
     conversation_id: str | None = None
     title: str | None = None
-
-
-class StreamAnswerMetadata(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    route: Literal["answer", "transfer"]
-    order_id: str | None = None
 
 
 class ConversationSummary(BaseModel):
@@ -86,6 +80,23 @@ class DashorderArgs(BaseModel):
             "未提供具体订单时传 null，查询当前登录用户的订单；不要猜测订单号。"
         ),
         examples=["NO-001", "order-id-001"],
+    )
+
+
+class ApproveResult(BaseModel):
+    """工单查询工具的参数；当前账号由后端登录信息确定。"""
+
+    model_config = ConfigDict(from_attributes=True)
+    approve_ref: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description=(
+            "用户提供或对话中明确指向的工单编号或工单 ID，不是问题原文、用户名或状态。"
+            "询问“我的工单情况”“待查询的工单”“待审核工单”但未提供编号时传 null，"
+            "由后端查询当前登录用户自己的工单，再根据结果说明状态；不要猜测编号。"
+        ),
+        examples=["TKT-0123456789ABCDEF0123456789ABCDEF", None],
     )
 
 
