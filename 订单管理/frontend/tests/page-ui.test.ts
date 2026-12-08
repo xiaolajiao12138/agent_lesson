@@ -41,20 +41,20 @@ describe('迁移后的页面操作', () => {
     expect(next).toBeDefined(); await next!.trigger('click'); await flushPromises();
     expect(backend.orders).toHaveBeenLastCalledWith({ order: 'keyword', status: '', page: 2, page_size: 8 });
   });
-  it('用转人工编号查询工单，并显示后端问题和查询错误', async () => {
+  it('用转人工编号和状态查询工单，并显示后端问题和空状态', async () => {
     const wrapper = mount(ApprovalsView); wrappers.push(wrapper);
     await flushPromises();
-    expect(backend.tickets).toHaveBeenCalledOnce();
+    expect(backend.tickets).toHaveBeenCalledExactlyOnceWith({ ticket_id: '', status: '' });
     expect(wrapper.text()).toContain(ticket.code);
-    expect(backend.ticket).not.toHaveBeenCalled();
     const id = 'abcdef0123456789abcdef0123456789';
     await wrapper.get('input').setValue('TKT-' + id.toUpperCase());
     await wrapper.get('form').trigger('submit'); await flushPromises();
-    expect(backend.ticket).toHaveBeenCalledExactlyOnceWith(id);
+    expect(backend.tickets).toHaveBeenLastCalledWith({ ticket_id: id, status: '' });
     expect(wrapper.text()).toContain(ticket.question);
-    backend.ticket.mockResolvedValueOnce(null);
+    backend.tickets.mockResolvedValueOnce([]);
     await wrapper.get('input').setValue('missing');
     await wrapper.get('form').trigger('submit'); await flushPromises();
+    expect(backend.tickets).toHaveBeenLastCalledWith({ ticket_id: 'missing', status: '' });
     expect(wrapper.text()).toContain('未查到可查看的工单');
     expect(wrapper.find('.n-alert').exists()).toBe(false);
     expect(wrapper.text()).not.toContain(ticket.question);

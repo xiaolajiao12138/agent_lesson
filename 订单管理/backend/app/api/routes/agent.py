@@ -167,10 +167,18 @@ def agenttickets(
     return ApiResponse(data=agentticketsResult.model_validate(ticket))
 
 
-@ticket_router.get("", response_model=ApiResponse[list[agentticketsResult]])
-def ticket_list(session: Database, current_user: User = Depends(get_current_user)):
+@ticket_router.get("/{ticket_id}/{status}", response_model=ApiResponse[list[agentticketsResult]])
+def ticket_list(
+    ticket_id: str,
+    status: str,
+    session: Database,
+    current_user: User = Depends(get_current_user),
+):
     return ApiResponse(
-        data=[agentticketsResult.model_validate(row) for row in list_tickets(session, current_user)]
+        data=[
+            agentticketsResult.model_validate(row)
+            for row in list_tickets(session, current_user, ticket_id, status)
+        ]
     )
 
 

@@ -17,6 +17,7 @@ import type {
   OrderListPage,
   ReviewInput,
   Ticket,
+  TicketQuery,
   TransferInput,
   User,
 } from "../types";
@@ -54,7 +55,7 @@ export const api = {
       data,
       headers: { "Idempotency-Key": key },
     }),
-  tickets: () => http.get<Ticket[]>({ url: "/tickets" }),
+  tickets: (params: TicketQuery = {}) => http.get<Ticket[]>({ url: "/tickets", params }),
   ticket: (id: string): Promise<Ticket | null> =>
     http.get<Ticket | null>({ url: `/tickets/${idPath(id)}` }),
   approvals: (params: ListParams = {}): Promise<Page<Ticket>> =>

@@ -94,10 +94,15 @@ def visible_tickets(user: User):
     return query
 
 
-def list_tickets(session: Session, user: User):
-    return session.scalars(
-        visible_tickets(user).order_by(Ticket.created_at.desc(), Ticket.id)
-    ).all()
+def list_tickets(
+    session: Session, user: User, ticket_id: str | None = None, status: str | None = None
+) -> list[Ticket]:
+    query = visible_tickets(user)
+    if ticket_id is not None:
+        query = query.where(Ticket.id == ticket_id)
+    if status is not None:
+        query = query.where(Ticket.status == status)
+    return session.scalars(query.order_by(Ticket.created_at.desc(), Ticket.id)).all()
 
 
 def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket | None:

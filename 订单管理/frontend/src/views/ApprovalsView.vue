@@ -15,9 +15,6 @@ const statusOptions = computed(() => [
   { label: "全部状态", value: "" },
   ...Object.entries(reviewLabels).map(([value, label]) => ({ value, label })),
 ]);
-const filteredRows = computed(() =>
-  rows.value.filter(ticket => !statusFilter.value || ticket.status === statusFilter.value)
-);
 
 function rejectionReason(ticket: Ticket): string {
   const event = [...ticket.events].reverse().find(item => item.action === "rejected");
@@ -32,7 +29,7 @@ let generation = 0;
 async function load() {
   const input = q.value.trim();
   rows.value = [];
-  // 转人工后展示的是 TKT- 编号，详情接口使用原始工单 ID。
+  // 转人工后展示的是 TKT- 编号，接口查询统一提取原始工单 ID。
   const code = /^TKT-([0-9a-f]{32})$/i.exec(input);
   const id = code ? code[1]!.toLowerCase() : input;
   const current = ++generation;
@@ -41,16 +38,16 @@ async function load() {
   notFound.value = false;
   loading.value = true;
   try {
-    if (!input) {
-      const tickets = await api.tickets();
-      if (current === generation) rows.value = tickets;
-      return;
-    }
-    const ticket = await api.ticket(id);
+    const tickets = await api.tickets({
+      ticket_id: id,
+      status: statusFilter.value,
+    });
     if (current === generation) {
-      rows.value = ticket ? [ticket] : [];
-      selected.value = ticket;
-      notFound.value = ticket === null;
+      rows.value = tickets;
+      if (input) {
+        selected.value = tickets.length === 1 ? tickets[0]! : null;
+        notFound.value = tickets.length === 0;
+      }
     }
   } catch (error) {
     if (current !== generation) return;
@@ -62,6 +59,12 @@ async function load() {
   } finally {
     if (current === generation) loading.value = false;
   }
+}
+
+function resetFilters() {
+  q.value = "";
+  statusFilter.value = "";
+  load();
 }
 const reviewing = ref<Ticket | null>(null);
 const note = ref("");
@@ -121,19 +124,17 @@ onMounted(load);
   <NForm class="approval-search" @submit.prevent="load">
     <NInput v-model:value="q" placeholder="输入工单编号或工单 ID" clearable
       :input-props="{ 'aria-label': '工单编号或工单 ID' }" />
-    <NButton type="primary" attr-type="submit">查询</NButton>
+    <NSelect v-model:value="statusFilter" :options="statusOptions" aria-label="工单状态"
+      class="status-select" @update:value="load" />
+    <NButton type="primary" attr-type="submit" :loading="loading">查询</NButton>
+    <NButton @click="resetFilters">重置</NButton>
   </NForm>
-  <div class="status-filter">
-    <label id="ticket-status-label">工单状态</label>
-    <NSelect v-model:value="statusFilter" :options="statusOptions" aria-labelledby="ticket-status-label"
-      @update:value="selected = null" />
-  </div>
   <NAlert v-if="errorText" type="error">{{ errorText }}</NAlert>
   <p v-else-if="loading" role="status">正在查询工单…</p>
-  <div v-if="filteredRows.length" class="ticket-list">
+  <div v-if="rows.length" class="ticket-list">
     <table aria-label="工单列表">
       <thead><tr><th>工单编号</th><th>客户问题</th><th>申请人</th><th>提交时间</th><th>状态</th><th>驳回原因</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="row in filteredRows" :key="row.id">
+      <tbody><tr v-for="row in rows" :key="row.id">
         <td>{{ row.code }}</td><td>{{ row.question }}</td><td>{{ row.customer_name }}</td>
         <td>{{ dateTime(row.created_at) }}</td><td><StatusBadge :status="row.status" /></td>
         <td class="reject-reason">{{ row.status === "rejected" ? rejectionReason(row) : "—" }}</td>
@@ -203,14 +204,13 @@ onMounted(load);
         </section>
       </div>
     </article>
-    <NEmpty v-if="!filteredRows.length && !loading && !errorText"
+    <NEmpty v-if="!rows.length && !loading && !errorText"
       :description="notFound ? '未查到可查看的工单，请核对完整编号' : statusFilter ? '暂无符合状态筛选的工单' : '暂无可查看的工单'" />
 </template>
 
 <style scoped>
 .event-content { white-space: pre-wrap; }
-.status-filter { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
-.status-filter .n-select { width: 150px; }
+.status-select { width: 160px; flex-shrink: 0; }
 .reject-reason { overflow-wrap: anywhere; white-space: pre-wrap; min-width: 120px; max-width: 250px; }
 .ticket-list { overflow-x: auto; background: white; border-radius: 10px; margin: 16px 0; }
 table { border-collapse: collapse; width: 100%; min-width: 680px; text-align: left; }

@@ -15,6 +15,7 @@ export type ReviewStatus = 'pending_review' | 'approved' | 'rejected';
 export interface TicketEvent { actor: string; action: string; note: string; created_at: string }
 export interface Ticket { id: string; code: string; order_id: string | null; customer_id: string; customer_name: string; question: string; status: ReviewStatus; version: number; created_at: string; events: TicketEvent[] }
 export interface TransferInput { question: string; order_id: string | null }
+export interface TicketQuery { ticket_id?: string; status?: string }
 export interface ReviewInput { ticket_id: string; tenant_id: string; reject_reason: string; version: number }
 export interface ChatInput { message: string; history: { role: 'user' | 'assistant'; content: string }[]; conversation_id?: string | null }
 export interface ChatAnswer { route: 'answer' | 'transfer'; message: string; order_id?: string | null; conversation_id?: string | null; title?: string | null }
