@@ -106,6 +106,21 @@ def events(response):
     ]
 
 
+def test_explicit_handoff_finishes_without_model(tmp_path, monkeypatch):
+    llm = FakeLLM()
+    with client_for(tmp_path, monkeypatch, llm) as client:
+        seed(client)
+        received = events(client.post(
+            "/api/agent/answer/stream",
+            json={"message": "人工", "history": []},
+            headers={"Authorization": "Bearer token"},
+        ))
+    assert not llm.requests
+    assert received[-1][0] == "done"
+    assert received[-1][1]["route"] == "transfer"
+    assert received[-1][1]["conversation_id"]
+
+
 def test_stream_hides_metadata_and_yields_text_deltas(tmp_path, monkeypatch):
     stream = FakeStream(
         chunk('{"rou'), chunk('te":"answer","order_id":null}\n你好'), chunk("，可以帮你查询订单。")
@@ -120,6 +135,31 @@ def test_stream_hides_metadata_and_yields_text_deltas(tmp_path, monkeypatch):
     }
     assert received[-1][1]["conversation_id"]
     assert stream.closed
+
+
+@pytest.mark.parametrize("reply", [
+    "您当前已通过的工单有 2 个：\n请查看工单列表。",
+    '{"route":"answer","order_id":null,"message":"工单查询完成。"}',
+])
+def test_ticket_tool_finishes_with_json_or_plain_text(tmp_path, monkeypatch, reply):
+    llm = FakeLLM(
+        FakeStream(chunk(tool_calls=[tool_part('{"ticket_ref":null}', "approve_tickets", "call-ticket")])),
+        FakeStream(chunk(reply[:4]), chunk(reply[4:])),
+    )
+    with client_for(tmp_path, monkeypatch, llm) as client:
+        seed(client)
+        received = events(client.post(
+            "/api/agent/answer/stream",
+            json={"message": "查询我已通过的工单", "history": []},
+            headers={"Authorization": "Bearer token"},
+        ))
+    assert "tools" not in llm.requests[1]
+    assert llm.requests[1]["response_format"] == {"type": "json_object"}
+    assert ("status", {"message": "正在查询工单"}) in received
+    assert received[-1][0] == "done"
+    expected = json.loads(reply)["message"] if reply.startswith("{") else reply
+    assert received[-1][1]["message"] == expected
+    assert received[-1][1]["order_id"] is None
 
 
 def test_json_mode_stream_yields_message_without_showing_json(tmp_path, monkeypatch):

@@ -89,6 +89,23 @@ class DashorderArgs(BaseModel):
     )
 
 
+class DashaapproveArgs(BaseModel):
+    """工单查询工具的入参；用户身份由后端登录信息决定。"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+
+    ticket_ref: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description=(
+            "用户提供的工单编号或工单 ID，不是用户的问题原文。"
+            "未提供具体工单时传 null，查询当前登录用户的工单；不要猜测工单编号。"
+        ),
+        examples=["TKT-001", "ticket-id-001"],
+    )
+
+
 class agentticketsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -129,3 +146,4 @@ class agentticketsResult(BaseModel):
 class approveInput(BaseModel):
     reject_reason: str = Field(description="驳回原因")
     ticket_id: str = Field(description="工单 ID")
+    tenant_id: str = Field(description="租户 ID")

@@ -64,6 +64,11 @@ function openReview(ticket: Ticket) {
 async function submitReview(decision: "approved" | "rejected") {
   const ticket = reviewing.value;
   if (!ticket || busy.value) return;
+  const tenantId = auth.user?.tenant_id;
+  if (!tenantId) {
+    reviewError.value = "无法获取当前店铺，请重新登录";
+    return;
+  }
   const opinion = note.value.trim();
   if (decision === "rejected" && !opinion) {
     reviewError.value = "请填写驳回原因";
@@ -75,6 +80,7 @@ async function submitReview(decision: "approved" | "rejected") {
   try {
     const updated = await api.review({
       ticket_id: ticket.id,
+      tenant_id: tenantId,
       reject_reason: decision === "rejected" ? opinion : "",
     });
     rows.value = rows.value.map(row => row.id === updated.id ? updated : row);
