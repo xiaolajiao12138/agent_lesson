@@ -3,7 +3,7 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from openai import OpenAIError
 from pydantic import ValidationError
@@ -167,13 +167,13 @@ def agenttickets(
     return ApiResponse(data=agentticketsResult.model_validate(ticket))
 
 
-@ticket_router.get("/{ticket_id}/{status}", response_model=ApiResponse[list[agentticketsResult]])
+@ticket_router.get("", response_model=ApiResponse[list[agentticketsResult]])
 def ticket_list(
-    ticket_id: str,
-    status: str,
     session: Database,
+    ticket_id: str | None = Query(default=None, description="工单ID或编号"),
+    status: str | None = Query(default=None, description="工单状态"),
     current_user: User = Depends(get_current_user),
-):
+) -> ApiResponse[list[agentticketsResult]]:
     return ApiResponse(
         data=[
             agentticketsResult.model_validate(row)
@@ -182,12 +182,12 @@ def ticket_list(
     )
 
 
-@ticket_router.get("/{ticket_id}", response_model=ApiResponse[agentticketsResult])
+@ticket_router.get("/{ticket_id}", response_model=ApiResponse[agentticketsResult | None])
 def ticket_detail(
     ticket_id: str,
     session: Database,
     current_user: User = Depends(get_current_user),
-) -> ApiResponse[agentticketsResult]:
+) -> ApiResponse[agentticketsResult | None]:
     ticket = read_ticket(session, current_user, ticket_id)
     if ticket is None:
         return ApiResponse(data=None)

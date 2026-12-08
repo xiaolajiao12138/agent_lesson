@@ -143,3 +143,39 @@ def test_concurrent_retries_only_create_one_ticket(client):
     assert len({item.json()["data"]["id"] for item in responses}) == 1
     with client.app.state.sessions() as session:
         assert session.scalar(select(func.count()).select_from(Ticket)) == 1
+
+
+def test_list_tickets_supports_query_filters(client):
+    first = client.post(
+        "/api/tickets", json={"question": "工单A"}, headers=headers(key="q-1")
+    ).json()["data"]
+    second = client.post(
+        "/api/tickets", json={"question": "工单B"}, headers=headers(key="q-2")
+    ).json()["data"]
+    review = client.post(
+        "/api/tickets/review",
+        json={
+            "ticket_id": first["id"],
+            "tenant_id": "shop_01",
+            "reject_reason": "",
+            "version": first["version"],
+        },
+        headers=headers(token="admin-token"),
+    )
+    assert review.status_code == 200
+
+    all_rows = client.get("/api/tickets?ticket_id=&status=", headers=headers())
+    assert all_rows.status_code == 200
+    assert {row["id"] for row in all_rows.json()["data"]} == {first["id"], second["id"]}
+
+    by_id = client.get(f"/api/tickets?ticket_id={first['id']}", headers=headers())
+    assert by_id.status_code == 200
+    assert [row["id"] for row in by_id.json()["data"]] == [first["id"]]
+
+    by_code = client.get(f"/api/tickets?ticket_id={second['code']}", headers=headers())
+    assert by_code.status_code == 200
+    assert [row["id"] for row in by_code.json()["data"]] == [second["id"]]
+
+    by_status = client.get("/api/tickets?status=approved", headers=headers())
+    assert by_status.status_code == 200
+    assert [row["id"] for row in by_status.json()["data"]] == [first["id"]]

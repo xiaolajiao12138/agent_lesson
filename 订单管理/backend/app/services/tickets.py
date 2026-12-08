@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -95,18 +95,35 @@ def visible_tickets(user: User):
 
 
 def list_tickets(
-    session: Session, user: User, ticket_id: str | None = None, status: str | None = None
+    session: Session,
+    user: User,
+    ticket_id: str | None = None,
+    status: str | None = None,
 ) -> list[Ticket]:
     query = visible_tickets(user)
-    if ticket_id is not None:
-        query = query.where(Ticket.id == ticket_id)
-    if status is not None:
-        query = query.where(Ticket.status == status)
-    return session.scalars(query.order_by(Ticket.created_at.desc(), Ticket.id)).all()
+    clean_ticket_id = ticket_id.strip() if ticket_id else ""
+    clean_status = status.strip() if status else ""
+    if clean_ticket_id:
+        query = query.where(
+            or_(
+                Ticket.id.icontains(clean_ticket_id, autoescape=True),
+                Ticket.code.icontains(clean_ticket_id, autoescape=True),
+            )
+        )
+    if clean_status:
+        query = query.where(Ticket.status == clean_status)
+    return list(session.scalars(query.order_by(Ticket.created_at.desc(), Ticket.id)).all())
 
 
 def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket | None:
-    return session.scalars(visible_tickets(user).where(Ticket.id == ticket_id)).one_or_none()
+    clean_ticket_id = ticket_id.strip()
+    if not clean_ticket_id:
+        return None
+    return session.scalars(
+        visible_tickets(user).where(
+            or_(Ticket.id == clean_ticket_id, Ticket.code == clean_ticket_id)
+        )
+    ).one_or_none()
 
 
 def approve_ticket(
@@ -148,8 +165,7 @@ def approve_ticket(
         )
         .values(status=new_status, events=new_events, version=expected_version + 1)
         .execution_options(synchronize_session=False)
-        .rowcount
-    )
+    ).rowcount
 
     if not updated:
         session.rollback()
