@@ -1,15 +1,28 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
-import { NAlert, NAvatar, NButton, NEmpty, NForm, NInput, NModal, NTimeline, NTimelineItem } from "naive-ui";
+import { computed, onMounted, ref } from "vue";
+import { NAlert, NAvatar, NButton, NEmpty, NForm, NInput, NModal, NSelect, NTimeline, NTimelineItem } from "naive-ui";
 import { auth } from "../stores/auth";
 import { api } from "../api";
 import type { Ticket } from "../types";
-import { dateTime, eventLabels } from "../utils/format";
+import { dateTime, eventLabels, reviewLabels } from "../utils/format";
 import Icon from "../components/Icon.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
 const q = ref("");
 const rows = ref<Ticket[]>([]);
+const statusFilter = ref("");
+const statusOptions = computed(() => [
+  { label: "全部状态", value: "" },
+  ...Object.entries(reviewLabels).map(([value, label]) => ({ value, label })),
+]);
+const filteredRows = computed(() =>
+  rows.value.filter(ticket => !statusFilter.value || ticket.status === statusFilter.value)
+);
+
+function rejectionReason(ticket: Ticket): string {
+  const event = [...ticket.events].reverse().find(item => item.action === "rejected");
+  return event?.note.replace(/^工单审批拒绝，原因：/, "").trim() || "未记录";
+}
 const selected = ref<Ticket | null>(null);
 const loading = ref(false);
 const errorText = ref("");
@@ -110,14 +123,20 @@ onMounted(load);
       :input-props="{ 'aria-label': '工单编号或工单 ID' }" />
     <NButton type="primary" attr-type="submit">查询</NButton>
   </NForm>
+  <div class="status-filter">
+    <label id="ticket-status-label">工单状态</label>
+    <NSelect v-model:value="statusFilter" :options="statusOptions" aria-labelledby="ticket-status-label"
+      @update:value="selected = null" />
+  </div>
   <NAlert v-if="errorText" type="error">{{ errorText }}</NAlert>
   <p v-else-if="loading" role="status">正在查询工单…</p>
-  <div v-if="rows.length" class="ticket-list">
+  <div v-if="filteredRows.length" class="ticket-list">
     <table aria-label="工单列表">
-      <thead><tr><th>工单编号</th><th>客户问题</th><th>申请人</th><th>提交时间</th><th>状态</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="row in rows" :key="row.id">
+      <thead><tr><th>工单编号</th><th>客户问题</th><th>申请人</th><th>提交时间</th><th>状态</th><th>驳回原因</th><th>操作</th></tr></thead>
+      <tbody><tr v-for="row in filteredRows" :key="row.id">
         <td>{{ row.code }}</td><td>{{ row.question }}</td><td>{{ row.customer_name }}</td>
         <td>{{ dateTime(row.created_at) }}</td><td><StatusBadge :status="row.status" /></td>
+        <td class="reject-reason">{{ row.status === "rejected" ? rejectionReason(row) : "—" }}</td>
         <td><NButton text @click="selected = row">详情</NButton>
           <NButton v-if="auth.user?.role === 'admin' && row.status === 'pending_review'"
             text type="primary" @click="openReview(row)">审批</NButton></td>
@@ -167,6 +186,7 @@ onMounted(load);
         </section>
         <section class="detail-section">
           <h3><Icon name="clock" :size="18" />处理记录</h3>
+          <p v-if="selected.status === 'rejected'" class="reject-reason">驳回原因：{{ rejectionReason(selected) }}</p>
           <NTimeline>
             <NTimelineItem
               v-for="(event, index) in selected.events"
@@ -183,12 +203,15 @@ onMounted(load);
         </section>
       </div>
     </article>
-    <NEmpty v-if="!rows.length && !selected && !loading && !errorText"
-      :description="notFound ? '未查到可查看的工单，请核对完整编号' : '暂无可查看的工单'" />
+    <NEmpty v-if="!filteredRows.length && !loading && !errorText"
+      :description="notFound ? '未查到可查看的工单，请核对完整编号' : statusFilter ? '暂无符合状态筛选的工单' : '暂无可查看的工单'" />
 </template>
 
 <style scoped>
 .event-content { white-space: pre-wrap; }
+.status-filter { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.status-filter .n-select { width: 150px; }
+.reject-reason { overflow-wrap: anywhere; white-space: pre-wrap; min-width: 120px; max-width: 250px; }
 .ticket-list { overflow-x: auto; background: white; border-radius: 10px; margin: 16px 0; }
 table { border-collapse: collapse; width: 100%; min-width: 680px; text-align: left; }
 th, td { padding: 12px; border-bottom: 1px solid #e5e9ef; }
