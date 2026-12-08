@@ -197,8 +197,19 @@ def approveticket(
         raise HTTPException(status_code=422, detail="ticket_id 不能为空")
     # 如果拒绝原因为空，则认为是审批通过；否则认为是审批拒绝
     if not sub_reject_reason:
-        return ApiResponse(data=approve_ticket(session, sub_ticket_id, True, None, current_user))
+        return ApiResponse(
+            data=approve_ticket(
+                session, sub_ticket_id, True, None, current_user, expected_version=payload.version
+            )
+        )
     else:
         return ApiResponse(
-            data=approve_ticket(session, sub_ticket_id, False, sub_reject_reason, current_user)
+            data=approve_ticket(
+                session,
+                sub_ticket_id,
+                False,
+                sub_reject_reason,
+                current_user,
+                expected_version=payload.version,
+            )
         )

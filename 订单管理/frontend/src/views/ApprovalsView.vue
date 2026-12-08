@@ -82,6 +82,7 @@ async function submitReview(decision: "approved" | "rejected") {
       ticket_id: ticket.id,
       tenant_id: tenantId,
       reject_reason: decision === "rejected" ? opinion : "",
+      version: ticket.version,
     });
     rows.value = rows.value.map(row => row.id === updated.id ? updated : row);
     if (selected.value?.id === updated.id) selected.value = updated;

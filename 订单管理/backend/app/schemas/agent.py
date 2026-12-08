@@ -147,3 +147,4 @@ class approveInput(BaseModel):
     reject_reason: str = Field(description="驳回原因")
     ticket_id: str = Field(description="工单 ID")
     tenant_id: str = Field(description="租户 ID")
+    version: int = Field(description="工单版本号")
