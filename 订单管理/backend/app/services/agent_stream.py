@@ -18,10 +18,9 @@ from .agent import (
     STREAM_FORMAT_RULE,
     STREAM_SYSTEM_PROMPT,
     execute_order_tool,
-    lookup_orders,
 )
 from .conversations import ChatTurn, append_message, complete_turn, fail_turn
-from .json_stream import partial_message
+from .json_stream import StreamAnswerParser
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +47,7 @@ async def stream_agent_answer(
     )
     visible_ids: set[str] = set()
     last_orders = None
+    answering_tickets = False
     partial_text = ""
     try:
         # 历史可能要求“只回复某几个字”，本轮再次明确机器读取的输出格式。
@@ -57,19 +57,36 @@ async def stream_agent_answer(
             await run_in_threadpool(append_message, session, turn, format_message)
         if turn is not None:
             yield sse("conversation", {"id": turn.conversation_id, "title": turn.title})
+        if payload.message.strip().rstrip("。！!?？") in {
+            "人工",
+            "转人工",
+            "人工客服",
+            "转人工客服",
+        }:
+            result = AgentResult(
+                route="transfer",
+                message="已为你转接人工客服，请点击下方入口提交申请。",
+            )
+            if turn is not None:
+                result = await run_in_threadpool(complete_turn, session, turn, result)
+            yield sse("done", result.model_dump())
+            return
         for _ in range(MAX_AGENT_TURNS):
             yield sse("status", {"message": "正在处理你的问题"})
             stream = await request.app.state.llm_client.chat.completions.create(
                 model=request.app.state.settings.openai_model,
                 messages=messages,
-                tools=ORDER_TOOL,
-                tool_choice="auto",
+                **(
+                    {"response_format": {"type": "json_object"}}
+                    if answering_tickets
+                    else {"tools": ORDER_TOOL, "tool_choice": "auto"}
+                ),
                 stream=True,
             )
+            print(stream)
             calls: dict[int, dict] = {}
-            text = ""
+            answer = StreamAnswerParser(visible_ids, answering_tickets)
             finish_reason = None
-            raw_output = ""
             async with stream:
                 async for chunk in stream:
                     if await request.is_disconnected():
@@ -93,32 +110,30 @@ async def stream_agent_answer(
                             call["function"]["name"] += part.function.name or ""
                             call["function"]["arguments"] += part.function.arguments or ""
                     if delta.content and not calls:
-                        raw_output += delta.content
-                        if len(raw_output) > 20000:
-                            raise ValueError("回答过长")
-                        # 唯一合法格式：完整 JSON 对象。从中增量提取 message，
-                        # 不向页面推送原始 JSON；纯文本无法解析，等待最终统一严格校验。
-                        decoded = partial_message(raw_output)
-                        if decoded is None:
-                            continue
-                        if len(decoded) > 2000:
-                            raise ValueError("回答正文过长")
-                        fragment = decoded[len(text):]
-                        text = decoded
-                        partial_text = text
+                        fragment = answer.feed(delta.content)
+                        partial_text = answer.text
                         if fragment:
                             yield sse("delta", {"content": fragment})
             if calls:
                 if finish_reason not in {"tool_calls", "stop"}:
                     raise ValueError("工具参数未完整返回")
-                if raw_output.strip():
+                if answer.has_answer:
                     raise ValueError("模型同时输出了答案与工具调用")
                 tool_calls = [calls[index] for index in sorted(calls)]
                 messages.append({"role": "assistant", "tool_calls": tool_calls})
                 if turn is not None:
                     await run_in_threadpool(append_message, session, turn, messages[-1])
                 for call in tool_calls:
-                    yield sse("status", {"message": "正在查询"})
+                    tool_name = call["function"]["name"]
+                    yield sse(
+                        "status",
+                        {
+                            "message": {
+                                "approve_tickets": "正在查询工单",
+                                "lookup_orders": "正在查询订单",
+                            }.get(tool_name, "正在查询")
+                        },
+                    )
                     observation, ids = await run_in_threadpool(
                         execute_order_tool,
                         call["function"]["name"],
@@ -128,6 +143,8 @@ async def stream_agent_answer(
                     )
                     visible_ids.update(ids)
                     tool_result = json.loads(observation)
+                    if tool_name == "approve_tickets" and "tickets" in tool_result:
+                        answering_tickets = True
                     if "orders" in tool_result:
                         last_orders = tool_result
                     messages.append(
@@ -140,42 +157,13 @@ async def stream_agent_answer(
                     if turn is not None:
                         await run_in_threadpool(append_message, session, turn, messages[-1])
                 continue
-            if finish_reason != "stop":
-                raise ValueError("模型未返回有效答案")
-            # 严格校验：只能是完整 JSON 对象；纯文本或残缺 JSON 直接报错，不做兜底。
-            result = AgentResult.model_validate_json(raw_output)
-            if result.order_id is not None and result.order_id not in visible_ids:
-                raise ValueError("未经核实的订单")
+            result = answer.finish(finish_reason)
             if turn is not None:
                 result = await run_in_threadpool(complete_turn, session, turn, result)
             yield sse("done", result.model_dump())
             return
         raise ValueError("问答模型未在限定轮次内完成回答")
-    except OpenAIError as error:
-        logger.exception("流式问答模型请求失败 (%s)", type(error).__name__)
-        if last_orders is None and payload.message.strip().rstrip("。！!?？") in {
-            "查询我的订单",
-            "查一下我的订单",
-            "查看我的订单",
-        }:
-            observation, _ = await run_in_threadpool(lookup_orders, session, current_user, None)
-            last_orders = json.loads(observation)
-        if last_orders is not None:
-            orders = last_orders["orders"]
-            lines = [
-                f"{row['order_no']}｜{row['status_label']}｜金额 {row['amount']}" for row in orders
-            ]
-            details = "\n".join(lines) if lines else "当前查询没有匹配的订单。"
-            if last_orders["truncated"]:
-                details += "\n仅显示前 10 条。"
-            result = AgentResult(
-                route="answer",
-                message=f"模型暂时不可用，以下是系统查到的订单数据：\n{details}"[:2000],
-            )
-            if turn is not None:
-                result = await run_in_threadpool(complete_turn, session, turn, result)
-            yield sse("done", result.model_dump())
-            return
+    except OpenAIError:
         yield sse("error", {"code": 502, "message": "问答模型暂时不可用，请重试"})
     except ValueError:
         logger.exception("流式问答输出校验失败")

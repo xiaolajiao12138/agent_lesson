@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -94,10 +94,15 @@ def visible_tickets(user: User):
     return query
 
 
-def list_tickets(session: Session, user: User):
-    return session.scalars(
-        visible_tickets(user).order_by(Ticket.created_at.desc(), Ticket.id)
-    ).all()
+def list_tickets(
+    session: Session, user: User, ticket_id: str | None = None, status: str | None = None
+) -> list[Ticket]:
+    query = visible_tickets(user)
+    if ticket_id is not None:
+        query = query.where(Ticket.id == ticket_id)
+    if status is not None:
+        query = query.where(Ticket.status == status)
+    return session.scalars(query.order_by(Ticket.created_at.desc(), Ticket.id)).all()
 
 
 def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket | None:
@@ -105,41 +110,50 @@ def read_ticket(session: Session, user: User, ticket_id: str) -> Ticket | None:
 
 
 def approve_ticket(
-    session: Session, ticket_id: str, approved: bool, reject_reason: str | None, user: User
+    session: Session,
+    ticket_id: str,
+    approved: bool,
+    reject_reason: str | None,
+    user: User,
+    expected_version: int,
 ) -> Ticket:
     """审批工单；拒绝时必须提供理由。"""
-    ticket_query = select(Ticket).where(Ticket.id == ticket_id)
+    print(ticket_id, "测试")
+    # 生成sql语句
+    ticket_query = select(Ticket).where(Ticket.id == ticket_id, Ticket.tenant_id == user.tenant_id)
+    # 数据库中找到这个工单
+    ticket = session.scalars(ticket_query).one_or_none()
     # 只允许管理员审批工单，客户无权审批。
     if user.role != "admin":
         raise HTTPException(status_code=403, detail="当前身份无权审批工单")
-    ticketid = session.scalars(ticket_query).one_or_none()
-    if ticketid is None:
+    if ticket is None:
         raise HTTPException(status_code=404, detail="工单不存在")
-    if ticketid.status != "pending_review":
+    if ticket.status != "pending_review":
         raise HTTPException(status_code=409, detail="工单已审批，无法重复审批")
-    if approved:
-        ticketid.status = "approved"
-        ticketid.events.append(
-            {
-                "actor": "admin",
-                "action": "approved",
-                "note": "工单审批通过",
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
+    new_status = "approved" if approved else "rejected"
+    new_event = {
+        "actor": user.name,
+        "action": new_status,
+        "note": "工单审批通过" if approved else f"工单审批拒绝，原因：{reject_reason}",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    new_events = [*(ticket.events or []), new_event]
+    updated = session.execute(
+        update(Ticket)
+        .where(
+            Ticket.id == ticket_id,
+            Ticket.tenant_id == user.tenant_id,
+            Ticket.status == "pending_review",
+            Ticket.version == expected_version,
         )
-    else:
-        ticketid.status = "rejected"
-        ticketid.events.append(
-            {
-                "actor": "admin",
-                "action": "rejected",
-                "note": f"工单审批拒绝，原因：{reject_reason}",
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-    try:
-        session.commit()
-    except Exception as e:
+        .values(status=new_status, events=new_events, version=expected_version + 1)
+        .execution_options(synchronize_session=False)
+        .rowcount
+    )
+
+    if not updated:
         session.rollback()
-        raise HTTPException(status_code=500, detail=f"审批工单失败：{str(e)}")
-    return ticketid
+        raise HTTPException(status_code=409, detail="工单已被其他人审批，请刷新后重试")
+    session.commit()
+    session.refresh(ticket)
+    return ticket

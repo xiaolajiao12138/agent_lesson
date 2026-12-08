@@ -24,13 +24,13 @@ function memoryStorage() { const data = new Map<string, string>(); return { getI
 describe('页面异步请求边界', () => {
   it('先发出的查询迟到时保留最新工单', async () => {
     const pending = deferred<unknown>();
-    const api = { ticket: (id: string) => id === 'A' ? pending.promise : Promise.resolve(ticket(id)) };
+    const api = { tickets: ({ ticket_id }: { ticket_id?: string }) => ticket_id === 'A' ? pending.promise : Promise.resolve([ticket(ticket_id || '')]) };
     const page = loadScript('ApprovalsView', ['q', 'selected', 'load'], { api });
     page.q.value = 'A';
     const first = page.load();
     page.q.value = 'B';
     await page.load();
-    pending.resolve(ticket('A'));
+    pending.resolve([ticket('A')]);
     await first;
     expect(page.selected.value.id).toBe('B');
   });

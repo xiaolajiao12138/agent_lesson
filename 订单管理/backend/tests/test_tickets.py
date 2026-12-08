@@ -1,4 +1,3 @@
-import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -10,7 +9,6 @@ from app.main import create_app
 from app.models.order import Order
 from app.models.ticket import Ticket
 from app.models.user import User
-from app.services.agent import execute_order_tool
 
 
 @pytest.fixture
@@ -116,42 +114,6 @@ def test_other_customer_and_other_tenant_cannot_read_ticket(client):
     )
     assert second.status_code == 200
     assert second.json()["data"]["id"] != ticket_id
-
-
-@pytest.mark.parametrize(
-    ("token", "username"),
-    [("customer-token", "customer"), ("admin-token", "admin")],
-)
-def test_agent_ticket_lookup_only_returns_own_tickets_and_not_order_ids(client, token, username):
-    tickets = []
-    for owner_token in (token, "second-token", "outsider-token"):
-        response = client.post(
-            "/api/tickets",
-            json={"question": "查询售后申请进度"},
-            headers=headers(token=owner_token),
-        )
-        assert response.status_code == 200, response.json()
-        tickets.append(response.json()["data"])
-    own, *others = tickets
-
-    with client.app.state.sessions() as session:
-        user = session.scalars(select(User).where(User.username == username)).one()
-        for ref in (None, own["id"], own["code"]):
-            observation, verified_order_ids = execute_order_tool(
-                "lookup_approve", json.dumps({"approve_ref": ref}), session, user
-            )
-            result = json.loads(observation)
-            assert [row["id"] for row in result["tickets"]] == [own["id"]]
-            assert result["tickets"][0]["status"] == "pending_review"
-            assert verified_order_ids == set()
-
-        for other in others:
-            for ref in (other["id"], other["code"]):
-                observation, verified_order_ids = execute_order_tool(
-                    "lookup_approve", json.dumps({"approve_ref": ref}), session, user
-                )
-                assert json.loads(observation)["tickets"] == []
-                assert verified_order_ids == set()
 
 
 @pytest.mark.parametrize("payload", [

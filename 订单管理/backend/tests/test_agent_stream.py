@@ -3,6 +3,7 @@ import copy
 import json
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 from openai import OpenAIError
 from sqlalchemy import select
@@ -105,11 +106,24 @@ def events(response):
     ]
 
 
+def test_explicit_handoff_finishes_without_model(tmp_path, monkeypatch):
+    llm = FakeLLM()
+    with client_for(tmp_path, monkeypatch, llm) as client:
+        seed(client)
+        received = events(client.post(
+            "/api/agent/answer/stream",
+            json={"message": "人工", "history": []},
+            headers={"Authorization": "Bearer token"},
+        ))
+    assert not llm.requests
+    assert received[-1][0] == "done"
+    assert received[-1][1]["route"] == "transfer"
+    assert received[-1][1]["conversation_id"]
+
+
 def test_stream_hides_metadata_and_yields_text_deltas(tmp_path, monkeypatch):
     stream = FakeStream(
-        chunk('{"route":"answer","message":"你好'),
-        chunk("，可以帮你查询订单。"),
-        chunk('","order_id":null}'),
+        chunk('{"rou'), chunk('te":"answer","order_id":null}\n你好'), chunk("，可以帮你查询订单。")
     )
     with client_for(tmp_path, monkeypatch, FakeLLM(stream)) as client:
         seed(client)
@@ -121,6 +135,31 @@ def test_stream_hides_metadata_and_yields_text_deltas(tmp_path, monkeypatch):
     }
     assert received[-1][1]["conversation_id"]
     assert stream.closed
+
+
+@pytest.mark.parametrize("reply", [
+    "您当前已通过的工单有 2 个：\n请查看工单列表。",
+    '{"route":"answer","order_id":null,"message":"工单查询完成。"}',
+])
+def test_ticket_tool_finishes_with_json_or_plain_text(tmp_path, monkeypatch, reply):
+    llm = FakeLLM(
+        FakeStream(chunk(tool_calls=[tool_part('{"ticket_ref":null}', "approve_tickets", "call-ticket")])),
+        FakeStream(chunk(reply[:4]), chunk(reply[4:])),
+    )
+    with client_for(tmp_path, monkeypatch, llm) as client:
+        seed(client)
+        received = events(client.post(
+            "/api/agent/answer/stream",
+            json={"message": "查询我已通过的工单", "history": []},
+            headers={"Authorization": "Bearer token"},
+        ))
+    assert "tools" not in llm.requests[1]
+    assert llm.requests[1]["response_format"] == {"type": "json_object"}
+    assert ("status", {"message": "正在查询工单"}) in received
+    assert received[-1][0] == "done"
+    expected = json.loads(reply)["message"] if reply.startswith("{") else reply
+    assert received[-1][1]["message"] == expected
+    assert received[-1][1]["order_id"] is None
 
 
 def test_json_mode_stream_yields_message_without_showing_json(tmp_path, monkeypatch):
@@ -161,7 +200,7 @@ def test_fragmented_tool_arguments_survive_the_next_model_turn(tmp_path, monkeyp
         chunk(tool_calls=[tool_part('{"order_', "lookup_orders", "call_1")]),
         chunk(tool_calls=[tool_part('ref":"NO-001"}')]),
     )
-    final = FakeStream(chunk('{"route":"transfer","order_id":"mine","message":"无法核实发货状态，可以转人工。"}'))
+    final = FakeStream(chunk('{"route":"transfer","order_id":"mine"}\n无法核实发货状态，可以转人工。'))
     llm = FakeLLM(first, final)
     with client_for(tmp_path, monkeypatch, llm) as client:
         seed(client)
@@ -175,9 +214,11 @@ def test_fragmented_tool_arguments_survive_the_next_model_turn(tmp_path, monkeyp
     assert first.closed and final.closed
 
 
-def test_plain_text_output_is_rejected_without_fallback(tmp_path, monkeypatch):
-    """模型不按 JSON 协议、直接输出纯文本 → 严格报错，不做兜底，也不流出正文"""
-    content = "不是约定的元信息\n不应显示这段内容。"
+@pytest.mark.parametrize("content", [
+    '{"route":"answer","order_id":"another-users-order"}\n不应显示这段内容。',
+    "不是约定的元信息\n不应显示这段内容。",
+])
+def test_bad_metadata_never_becomes_an_answer_card(tmp_path, monkeypatch, content):
     with client_for(tmp_path, monkeypatch, FakeLLM(FakeStream(chunk(content)))) as client:
         seed(client)
         received = events(request_stream(client))
@@ -185,19 +226,9 @@ def test_plain_text_output_is_rejected_without_fallback(tmp_path, monkeypatch):
     assert not any(name in {"delta", "done"} for name, _ in received)
 
 
-def test_unverified_order_id_is_rejected(tmp_path, monkeypatch):
-    """完整 JSON 但 order_id 不是本轮工具核实的订单 → 报错，不产生 done 答案卡片"""
-    content = '{"route":"answer","message":"不应显示这段内容。","order_id":"another-users-order"}'
-    with client_for(tmp_path, monkeypatch, FakeLLM(FakeStream(chunk(content)))) as client:
-        seed(client)
-        received = events(request_stream(client))
-    assert received[-1][0] == "error"
-    assert not any(name == "done" for name, _ in received)
-
-
 def test_interrupted_stream_has_error_and_no_done(tmp_path, monkeypatch):
     stream = FakeStream(
-        chunk('{"route":"answer","message":"部分回答"'), OpenAIError("test interruption")
+        chunk('{"route":"answer","order_id":null}\n部分回答'), OpenAIError("test interruption")
     )
     with client_for(tmp_path, monkeypatch, FakeLLM(stream)) as client:
         seed(client)
@@ -210,7 +241,7 @@ def test_interrupted_stream_has_error_and_no_done(tmp_path, monkeypatch):
 
 def test_model_token_limit_does_not_complete_a_partial_answer(tmp_path, monkeypatch):
     stream = FakeStream(
-        chunk('{"route":"answer","message":"只有半段"'),
+        chunk('{"route":"answer","order_id":null}\n只有半段'),
         chunk(finish_reason="length"),
         finish=False,
     )
@@ -223,7 +254,7 @@ def test_model_token_limit_does_not_complete_a_partial_answer(tmp_path, monkeypa
 
 def test_generator_yields_before_model_finishes_and_closes_on_cancel():
     stream = FakeStream(
-        chunk('{"route":"answer","message":"第一段"'), chunk('第二段"')
+        chunk('{"route":"answer","order_id":null}\n第一段'), chunk("第二段")
     )
     llm = FakeLLM(stream)
 

@@ -117,7 +117,7 @@ def test_cancelled_stream_keeps_partial_text_in_database(tmp_path, monkeypatch):
             user = session.scalars(select(User).where(User.username == "customer")).one()
             payload = AgentInput(message="流式中断问题")
             turn = begin_turn(session, user, payload, STREAM_SYSTEM_PROMPT)
-            stream = FakeStream(chunk('{"route":"answer","message":"已生成一部分'), chunk('未读取"'))
+            stream = FakeStream(chunk('{"route":"answer","order_id":null}\n已生成一部分'), chunk("未读取"))
             async def connected():
                 return False
             request = SimpleNamespace(

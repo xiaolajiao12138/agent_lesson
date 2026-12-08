@@ -22,14 +22,20 @@ class AgentInput(BaseModel):
 
 
 class AgentResult(BaseModel):
-    # 完整 JSON 模式最终校验：允许额外字段（如 ticket_id），核心字段仍严格
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     route: Literal["answer", "transfer"]
     message: ChatText
     order_id: str | None = None
     conversation_id: str | None = None
     title: str | None = None
+
+
+class StreamAnswerMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    route: Literal["answer", "transfer"]
+    order_id: str | None = None
 
 
 class ConversationSummary(BaseModel):
@@ -83,20 +89,20 @@ class DashorderArgs(BaseModel):
     )
 
 
-class ApproveResult(BaseModel):
-    """工单查询工具的参数；当前账号由后端登录信息确定。"""
+class DashaapproveArgs(BaseModel):
+    """工单查询工具的入参；用户身份由后端登录信息决定。"""
 
-    model_config = ConfigDict(from_attributes=True)
-    approve_ref: str | None = Field(
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+
+    ticket_ref: str | None = Field(
         default=None,
         min_length=1,
         max_length=64,
         description=(
-            "用户提供或对话中明确指向的工单编号或工单 ID，不是问题原文、用户名或状态。"
-            "询问“我的工单情况”“待查询的工单”“待审核工单”但未提供编号时传 null，"
-            "由后端查询当前登录用户自己的工单，再根据结果说明状态；不要猜测编号。"
+            "用户提供的工单编号或工单 ID，不是用户的问题原文。"
+            "未提供具体工单时传 null，查询当前登录用户的工单；不要猜测工单编号。"
         ),
-        examples=["TKT-0123456789ABCDEF0123456789ABCDEF", None],
+        examples=["TKT-001", "ticket-id-001"],
     )
 
 
@@ -140,3 +146,5 @@ class agentticketsResult(BaseModel):
 class approveInput(BaseModel):
     reject_reason: str = Field(description="驳回原因")
     ticket_id: str = Field(description="工单 ID")
+    tenant_id: str = Field(description="租户 ID")
+    version: int = Field(description="工单版本号")
