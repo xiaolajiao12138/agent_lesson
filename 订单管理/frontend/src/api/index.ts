@@ -9,6 +9,10 @@ import type {
   ChatInput,
   ConversationDetail,
   ConversationSummary,
+  KnowledgeDoc,
+  KnowledgeQuery,
+  KnowledgeRecallItem,
+  KnowledgeStatus,
   ListParams,
   LoginInput,
   LoginResult,
@@ -54,4 +58,24 @@ export const api = {
     http.get<Ticket | null>({ url: `/tickets/${idPath(id)}` }),
   review: (data: ReviewInput): Promise<Ticket> =>
     http.post<Ticket>({ url: "/tickets/review", data }),
+  knowledgeList: (params: KnowledgeQuery = {}): Promise<KnowledgeDoc[]> =>
+    http.get<KnowledgeDoc[]>({ url: "/knowledge", params }),
+  uploadKnowledge: (formData: FormData): Promise<KnowledgeDoc> =>
+    http.post<KnowledgeDoc>({
+      url: "/knowledge/upload",
+      data: formData,
+      timeout: 90000,
+    }),
+  updateKnowledgeStatus: (id: string, status: KnowledgeStatus): Promise<KnowledgeDoc> =>
+    http.patch<KnowledgeDoc>({
+      url: `/knowledge/${idPath(id)}/status`,
+      data: { status },
+    }),
+  deleteKnowledge: (id: string): Promise<null> =>
+    http.delete<null>({ url: `/knowledge/${idPath(id)}` }),
+  recallKnowledge: (query: string, top_k = 5): Promise<KnowledgeRecallItem[]> =>
+    http.post<KnowledgeRecallItem[]>({
+      url: "/knowledge/recall",
+      data: { query, top_k },
+    }),
 };

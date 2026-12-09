@@ -23,3 +23,8 @@ export interface ConversationSummary { id: string; title: string; created_at: st
 export interface SavedChatMessage { id: number; role: 'system' | 'user' | 'assistant' | 'tool'; message: string; content: { answer?: Pick<ChatAnswer, 'route' | 'order_id'>; error?: string; [key: string]: unknown }; status: 'pending' | 'complete' | 'failed' | 'interrupted'; created_at: string }
 export interface ConversationDetail extends ConversationSummary { messages: SavedChatMessage[] }
 export interface ChatViewMessage { id: string; role: 'user' | 'assistant'; content: string; route?: ChatAnswer['route']; ticket?: Ticket; order_id?: string | null; question?: string; error?: boolean; errorText?: string; streaming?: boolean; progress?: string }
+export type KnowledgeCategory = 'after_sales' | 'refund' | 'shipping' | 'ticket' | 'order';
+export type KnowledgeStatus = 'enabled' | 'draft';
+export interface KnowledgeDoc { id: string; title: string; file_name: string; file_size?: number; category: KnowledgeCategory; tags: string[]; content?: string; status: KnowledgeStatus; chunk_count: number; updated_at: string; updated_by?: string }
+export interface KnowledgeQuery { q?: string; category?: string; status?: string }
+export interface KnowledgeRecallItem { doc_id: string; doc_title: string; chunk_index: number; snippet: string; score: number }
