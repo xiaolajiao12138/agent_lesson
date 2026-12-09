@@ -10,7 +10,7 @@ def test_business_routes_are_registered():
     """已有业务路由应出现在接口文档中。"""
     with TestClient(create_app()) as client:
         schema = client.get("/openapi.json").json()
-        assert "/api/agent/answer" in schema["paths"]
+        assert "/api/agent/answer/stream" in schema["paths"]
         assert "/api/auth/login" in schema["paths"]
         assert client.get("/docs").status_code == 200
 

@@ -1,5 +1,6 @@
 """服务端维护对话历史；一轮完成后才作为下一轮的模型上下文。"""
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -15,6 +16,14 @@ from ..schemas.agent import AgentInput, AgentResult
 
 @dataclass
 class ChatTurn:
+    """描述一次用户提问的完整生命周期上下文。
+
+    字段说明：
+    - request_id：本轮唯一请求号，用于把本轮产生的 user/system/assistant/tool 多条消息绑在一起，
+      成功时批量改 complete，失败时批量改 interrupted/failed，并作为会话并发锁的持有凭证。
+    - finished：幂等标记，避免 complete_turn 已成功后，finally 里的 fail_turn 再次误修改状态。
+    """
+
     conversation_id: str
     title: str
     request_id: str
@@ -67,12 +76,59 @@ def append_message(
         session.commit()
 
 
+def _format_assistant_json(route: str, order_id: str | None, message: str) -> str:
+    return json.dumps(
+        {"route": route, "order_id": order_id, "message": message},
+        ensure_ascii=False,
+    )
+
+
+def _to_model_message(item: ConversationMessage) -> dict:
+    """将数据库记录还原为发给大模型的消息；assistant 统一为标准 JSON 格式。
+
+    为什么要把历史 assistant 还原成 JSON 而不是直接发纯文本：
+    - 大模型会强烈模仿上下文里历史 assistant 的输出风格（Few-shot 效应）。
+    - 如果发给模型的历史全是纯文本，模型在后续轮次很容易忘记输出 JSON 对象，导致流式解析器报格式错误；
+      而前端展示依然读 item.message（纯文本），互不冲突。
+    """
+    if item.role == "assistant" and not item.content.get("tool_calls"):
+        answer = item.content.get("answer")
+        route = answer.get("route", "answer") if isinstance(answer, dict) else "answer"
+        order_id = answer.get("order_id") if isinstance(answer, dict) else None
+        text = item.message or (item.content.get("content") or "")
+        return {"role": "assistant", "content": _format_assistant_json(route, order_id, text)}
+    return {
+        key: value
+        for key, value in item.content.items()
+        if key in {"role", "content", "tool_calls", "tool_call_id"}
+    }
+
+
+def _normalize_client_history(history: list[dict]) -> list[dict]:
+    """首次建会话时兼容客户端传入的 history，将纯文本 assistant 同样统一为 JSON。"""
+    normalized: list[dict] = []
+    for item in history:
+        if item.get("role") == "assistant":
+            text = (item.get("content") or "").strip()
+            if not text.startswith("{"):
+                normalized.append(
+                    {"role": "assistant", "content": _format_assistant_json("answer", None, text)}
+                )
+                continue
+        normalized.append(item)
+    return normalized
+
+
 def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -> ChatTurn:
+    """开启一轮新对话：校验权限、抢占会话并发锁、加载历史上下文并落库本轮 user 消息。"""
     now = datetime.now(timezone.utc)
     request_id = uuid4().hex
     if payload.conversation_id:
         row = owned_conversation(session, user, payload.conversation_id)
-        # 同一会话只允许一个回答；超过十分钟的旧请求视为中断，可重新发起。
+        # 为什么加 active_request_id 并发锁 + 10 分钟超时（stale_before）：
+        # - 防止用户在模型还没答完时连点发送，导致同一会话两路并发写入、历史消息交错错乱（直接返回 409）。
+        # - 加 10 分钟超时兜底：如果进程异常崩溃（kill -9）没来得及执行 finally 释放锁，
+        #   不加超时的话该会话会永久死锁无法再提问。
         stale_before = now - timedelta(minutes=10)
         acquired = session.execute(
             update(Conversation)
@@ -87,6 +143,7 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
         ).rowcount
         if not acquired:
             raise HTTPException(409, "此对话正在回答中，请稍后再发送")
+        # 把上一轮因异常崩溃遗留的 pending 消息标记为 interrupted，防止它们混入后续上下文。
         session.execute(
             update(ConversationMessage)
             .where(
@@ -95,12 +152,11 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
             )
             .values(status="interrupted")
         )
+        # 为什么只加载 status == "complete" 且 role != "system" 的历史消息：
+        # - 过滤 failed/interrupted：失败残缺的半截对话不该污染下一轮模型理解；
+        # - 过滤旧 system：避免重复堆叠每一轮的系统提示词和 STREAM_FORMAT_RULE，节省 Token 且防止旧规则干扰。
         previous = [
-            {
-                key: value
-                for key, value in item.content.items()
-                if key in {"role", "content", "tool_calls", "tool_call_id"}
-            }
+            _to_model_message(item)
             for item in saved_messages(session, row.id)
             if item.status == "complete" and item.role != "system"
         ]
@@ -117,7 +173,7 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
         session.add(row)
         session.flush()
         # 新页面首次接入时兼容旧 history；有会话 ID 后一律使用数据库历史。
-        previous = [item.model_dump() for item in payload.history]
+        previous = _normalize_client_history([item.model_dump() for item in payload.history])
     turn = ChatTurn(
         row.id,
         row.title,
@@ -200,8 +256,10 @@ def fail_turn(
     reason: str = "回答未完成",
     status: str = "failed",
 ) -> None:
+    """本轮异常或中断时的收尾：回滚脏事务、保留已生成的半截文本、释放会话并发锁。"""
     if turn.finished:
         return
+    # 为什么先 rollback：如果前一步数据库操作抛了异常，Session 可能处于失效状态，不回滚直接写库会再次报错导致锁释放失败。
     session.rollback()
     session.execute(
         update(ConversationMessage)
@@ -222,6 +280,8 @@ def fail_turn(
             created_at=datetime.now(timezone.utc),
         )
     )
+    # 释放锁时必须同时校验 active_request_id == turn.request_id：
+    # 防止超时后已被新请求接管的锁被旧请求误释放。
     session.execute(
         update(Conversation)
         .where(

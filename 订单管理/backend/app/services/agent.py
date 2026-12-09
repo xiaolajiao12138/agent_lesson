@@ -1,4 +1,4 @@
-"""普通问答与流式问答共用的规则和只读订单工具。"""
+"""流式问答使用的规则和只读订单/工单工具。"""
 
 import json
 
@@ -11,10 +11,17 @@ from ..models.user import User
 from ..schemas.agent import DashaapproveArgs, DashorderArgs
 from ..schemas.order import orderstatus
 
+# 单次提问允许的最大模型交互轮次（例如：查工具 -> 再查工具 -> 输出最终答案）。
+# 不设上限的话，模型抽风反复调工具会造成死循环和高额 Token 消耗。
 MAX_AGENT_TURNS = 4
+# 将数据库里英文状态码（如 paid）和中文枚举值统一映射为中文标签，
+# 避免模型自行翻译英文状态码出现口径不一致（如把 paid 译成“已完成”而非“待发货”）。
 ORDER_STATUS_LABELS = {member.name: member.value for member in orderstatus}
 ORDER_STATUS_LABELS.update({member.value: member.value for member in orderstatus})
 
+# 提供给大模型的 Function Calling 工具声明：
+# 为什么只提供只读查询工具，不提供“创建工单/审批工单/改订单”等写工具：
+# - 写操作属于高风险动作，必须由用户在前端页面显式点击确认（且带幂等键），防止模型误触发或被提示词注入诱导改库。
 ORDER_TOOL: list[ChatCompletionToolParam] = [
     {
         "type": "function",
@@ -51,13 +58,9 @@ AGENT_RULES = (
     "只问「我的工单状态」且无法从上下文确定具体工单时，列出本人可见工单及其状态。"
     "示例三：用户问「有哪些待审核的工单」，筛选 pending_review（待审批）；"
     "「已通过」对应 approved，「已驳回」对应 rejected。筛选无结果时，明确告知没有符合条件的工单。"
+    "工单状态和审批结果可能随时变化，用户再次查询工单或追问驳回原因时，应优先重新调用 approve_tickets 获取最新结果，并依据工具返回的 events 说明审批或驳回原因。"
     "查询工单时不要调用 lookup_orders，也不要创建或审批工单；不要用订单号代替工单编号。"
     "若工具不可用或查询失败，说明无法获取实时结果，引导用户到审批中心查看，不要编造工单或审批状态。"
-)
-SYSTEM_PROMPT = AGENT_RULES + (
-    "遇到「我的工单有哪些」「工单状态」「待审核工单」等查询，优先使用已提供的 approve_tickets。"
-    "查询完成后，将工单列表、状态或无结果说明写入 message，使用 route=answer、order_id=null。"
-    '最终仅输出 JSON 对象：{"route":"answer 或 transfer","message":"给用户的回答","order_id":null}。'
 )
 STREAM_SYSTEM_PROMPT = AGENT_RULES + (
     "查询工单列表、状态或待审核工单时，先发起 approve_tickets 工具调用（若已提供），收到结果后再输出正文。"
@@ -78,9 +81,17 @@ STREAM_FORMAT_RULE = (
 def lookup_orders(
     session: Session, current_user: User, order_ref: str | None
 ) -> tuple[str, set[str]]:
+    """只读查询当前登录用户的订单，并返回 (工具结果 JSON, 可见订单 ID 集合)。
+
+    为什么强制按 current_user.username 过滤：
+    - 权限边界必须在服务端代码中硬编码执行，绝不能依赖提示词约束；不加会导致用户诱导模型查出别人的订单。
+    """
     query = select(Order).where(Order.username == current_user.username)
     if order_ref:
         query = query.where(or_(Order.order == order_ref, Order.id == order_ref))
+    # 为什么 limit(11) 再切片 [:10]：
+    # - 多查 1 条即可精准判断是否存在更多数据（truncated = len(rows) > 10），无需额外执行一次 COUNT 查询；
+    # - 不做截断的话，订单上千条时会瞬间撑爆模型上下文窗口甚至超长报错。
     rows = session.scalars(query.limit(11)).all()
     visible = rows[:10]
     result = {
@@ -103,6 +114,7 @@ def lookup_orders(
 def approve_tickets(
     session: Session, current_user: User, ticket_ref: str | None
 ) -> tuple[str, set[str]]:
+    """只读查询当前登录用户可见的工单（权限范围由 tickets 服务按角色与租户控制）。"""
     from .tickets import list_tickets, read_ticket
 
     if ticket_ref:
@@ -110,6 +122,8 @@ def approve_tickets(
         tickets = [ticket] if ticket else []
     else:
         tickets = list_tickets(session, current_user)
+    # 最多返回 10 条，与 truncated 标记保持一致；不切片的话工单过多会撑大上下文且导致 truncated 与实际条数矛盾。
+    visible = tickets[:10]
     result = {
         "tickets": [
             {
@@ -120,17 +134,26 @@ def approve_tickets(
                 "customer_name": ticket.customer_name,
                 "question": ticket.question,
                 "status": ticket.status,
+                # 为什么必须返回 events（流转与审批记录）：
+                # - 驳回原因、审批备注存在 events 里；不加的话用户追问“为什么驳回”时模型看不到依据，只能胡猜或答不出。
+                "events": ticket.events,
             }
-            for ticket in tickets
+            for ticket in visible
         ],
         "truncated": len(tickets) > 10,
     }
-    return json.dumps(result, ensure_ascii=False), {ticket.id for ticket in tickets}
+    return json.dumps(result, ensure_ascii=False), {ticket.id for ticket in visible}
 
 
 def execute_order_tool(
     name: str, arguments: str, session: Session, current_user: User
 ) -> tuple[str, set[str]]:
+    """统一分发并校验大模型发起的工具调用。
+
+    为什么捕获 ValueError/TypeError 返回 error JSON 而不是直接抛异常中断请求：
+    - 模型偶尔会生成格式不合法的参数（如多传字段或传错类型），把错误作为工具结果回传给模型后，
+      模型有机会自我纠正并重新发起正确调用；直接抛异常会让整轮对话立刻失败。
+    """
     try:
         if name == "approve_tickets":
             args = DashaapproveArgs.model_validate_json(arguments)

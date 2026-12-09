@@ -162,6 +162,32 @@ def test_ticket_tool_finishes_with_json_or_plain_text(tmp_path, monkeypatch, rep
     assert received[-1][1]["order_id"] is None
 
 
+def test_followup_ticket_query_without_tool_call_still_succeeds(tmp_path, monkeypatch):
+    llm = FakeLLM(
+        FakeStream(chunk(tool_calls=[tool_part('{"ticket_ref":null}', "approve_tickets", "call-1")])),
+        FakeStream(chunk('{"route":"answer","order_id":null,"message":"您有 1 个已驳回工单。"}')),
+        FakeStream(chunk("您当前有 1 个已驳回的工单：\n1. 工单 TKT-001 — 状态：已驳回")),
+    )
+    with client_for(tmp_path, monkeypatch, llm) as client:
+        seed(client)
+        first = events(client.post(
+            "/api/agent/answer/stream",
+            json={"message": "我有哪些已驳回的工单", "history": []},
+            headers={"Authorization": "Bearer token"},
+        ))
+        assert first[-1][0] == "done"
+        cid = first[-1][1]["conversation_id"]
+        second = events(client.post(
+            "/api/agent/answer/stream",
+            json={"message": "我有哪些已驳回的工单", "conversation_id": cid},
+            headers={"Authorization": "Bearer token"},
+        ))
+    assert second[-1][0] == "done"
+    assert second[-1][1]["route"] == "answer"
+    assert second[-1][1]["order_id"] is None
+    assert "已驳回的工单" in second[-1][1]["message"]
+
+
 def test_json_mode_stream_yields_message_without_showing_json(tmp_path, monkeypatch):
     stream = FakeStream(
         chunk('{"route":"answer","message":"你好'),

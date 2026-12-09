@@ -12,8 +12,6 @@ import type {
   ListParams,
   LoginInput,
   LoginResult,
-  Order,
-  Page,
   OrderListPage,
   ReviewInput,
   Ticket,
@@ -38,10 +36,6 @@ export const api = {
       url: "/order/list",
       data: params,
     }),
-  order: (id: string): Promise<Order> =>
-    http.get<Order>({ url: `/orders/${idPath(id)}` }),
-  answer: (data: ChatInput): Promise<ChatAnswer> =>
-    http.post<ChatAnswer>({ url: "/agent/answer", data, timeout: 90000 }),
   answerStream: async (data: ChatInput, onEvent: (event: AnswerStreamEvent) => void, signal?: AbortSignal): Promise<ChatAnswer> => {
     const stream = await http.post<ReadableStream<Uint8Array>>(
       { url: '/agent/answer/stream', data, adapter: 'fetch', responseType: 'stream', timeout: 90000, signal },
@@ -58,8 +52,6 @@ export const api = {
   tickets: (params: TicketQuery = {}) => http.get<Ticket[]>({ url: "/tickets", params }),
   ticket: (id: string): Promise<Ticket | null> =>
     http.get<Ticket | null>({ url: `/tickets/${idPath(id)}` }),
-  approvals: (params: ListParams = {}): Promise<Page<Ticket>> =>
-    http.get<Page<Ticket>>({ url: "/approvals", params }),
   review: (data: ReviewInput): Promise<Ticket> =>
     http.post<Ticket>({ url: "/tickets/review", data }),
 };

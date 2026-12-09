@@ -91,15 +91,6 @@ def create_order(
     )
 
 
-@order_router.post("/detail", response_model=ApiResponse[None])
-def order_detail(payload: OrderInput) -> ApiResponse[None]:
-    """订单详情接口，暂未实现"""
-    return ApiResponse(
-        data=None,
-        message="订单详情接口暂未实现",
-    )
-
-
 @order_router.post("/update", response_model=ApiResponse[None])
 def update_order(
     payload: OrderUpdateInput, session: Database, current_user: User = Depends(get_current_user)

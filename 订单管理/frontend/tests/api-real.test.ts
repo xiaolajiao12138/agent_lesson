@@ -37,11 +37,24 @@ describe('业务请求统一发送给真实后端', () => {
     expect(received[0]?.headers.has('Authorization')).toBe(false);
   });
   it('问答接口不可用时直接报错，不返回固定回答', async () => {
-    http.getAxios().defaults.adapter = async config => {
-      throw new AxiosError('Service Unavailable', 'ERR_BAD_RESPONSE', config, undefined,
-        { config, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), data: { code: 503, message: '后端问答接口暂不可用', data: null } });
-    };
-    await expect(api.answer({ message: '查询订单', history: [] })).rejects.toThrow('后端问答接口暂不可用');
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ code: 503, message: '后端问答接口暂不可用', data: null })));
+        controller.close();
+      },
+    });
+    const interceptorId = http.getAxios().interceptors.request.use(config => {
+      config.adapter = async reqConfig => {
+        throw new AxiosError('Service Unavailable', 'ERR_BAD_RESPONSE', reqConfig, undefined,
+          { config: reqConfig, status: 503, statusText: 'Unavailable', headers: new AxiosHeaders(), data: body });
+      };
+      return config;
+    });
+    try {
+      await expect(api.answerStream({ message: '查询订单', history: [] }, () => {})).rejects.toThrow('后端问答接口暂不可用');
+    } finally {
+      http.getAxios().interceptors.request.eject(interceptorId);
+    }
   });
   it('转人工通过 HTTP 发送幂等键和问题，而不是在浏览器生成工单', async () => {
     const received: InternalAxiosRequestConfig[] = [];
