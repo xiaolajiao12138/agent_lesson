@@ -7,11 +7,18 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from ...db import Database
 from ...models.user import User
 from ...schemas.base import ApiResponse
-from ...schemas.knowledge import KnowledgeCategory, KnowledgeDocResult, KnowledgeStatus
+from ...schemas.knowledge import (
+    KnowledgeCategory,
+    KnowledgeDocResult,
+    KnowledgeStatus,
+    KnowledgeStatusUpdate,
+)
 from ...services.knowledge import (
     create_knowledge_document,
+    delete_knowledge_document,
     extract_text,
     list_knowledge_documents,
+    update_knowledge_status,
 )
 from .auth import get_current_user
 
@@ -78,3 +85,26 @@ async def upload_file(
         content=content,
     )
     return ApiResponse(data=KnowledgeDocResult.model_validate(doc), message="文档上传成功")
+
+
+@upload_file_router.patch("/{doc_id}/status", response_model=ApiResponse[KnowledgeDocResult])
+def patch_knowledge_status(
+    doc_id: str,
+    payload: KnowledgeStatusUpdate,
+    session: Database,
+    current_user: User = Depends(get_current_user),
+) -> ApiResponse[KnowledgeDocResult]:
+    """启用或停用知识库文档"""
+    doc = update_knowledge_status(session, current_user, doc_id, payload.status)
+    return ApiResponse(
+        data=KnowledgeDocResult.model_validate(doc),
+        message="文档已启用" if doc.status == "enabled" else "文档已停用",
+    )
+
+
+@upload_file_router.delete("/{doc_id}", response_model=ApiResponse[None])
+def remove_knowledge_document(
+    doc_id: str, session: Database, current_user: User = Depends(get_current_user)
+) -> ApiResponse[None]:
+    delete_knowledge_document(session, current_user, doc_id)
+    return ApiResponse(data=None, message="文档已删除")

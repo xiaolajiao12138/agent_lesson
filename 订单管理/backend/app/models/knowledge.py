@@ -19,7 +19,7 @@ class KnowledgeDocument(Base):
     status: Mapped[str] = mapped_column(String(16), index=True, default="enabled")
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_by: Mapped[str] = mapped_column(String(64))
-    created_by: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 

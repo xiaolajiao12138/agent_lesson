@@ -23,17 +23,17 @@ def extract_text(raw_bytes: bytes, suffix: str) -> str:
         if not text:
             raise HTTPException(status_code=422, detail="文档内容不能为空")
         return text
-    raise HTTPException(status_code=422, detail="暂不支持解析{suffix}格式")
+    raise HTTPException(status_code=422, detail=f"暂不支持解析{suffix}格式")
 
 
 def split_chunks(text: str, max_chars: int = 300, overlap: int = 40) -> list[str]:
     """
     按空行分段，超长段落按滑动窗口切块
     为什么超长段落要加overlap
-    如果一条规则刚好跨在300边界上，硬切会把上下文截断：
+    如果一条规则刚好跨在300边界上，硬切会把上下文截断w：
     保留少量重叠能让前后两端都保留完整语境，提高RAG检索命中率，
     """
-    paragraphs = [part.strip() for part in text.replace("\r\n", "\n\n") if part.strip()]
+    paragraphs = [part.strip() for part in text.replace("\r\n", "\n").split("\n\n") if part.strip()]
     chunks: list[str] = []
     step = max(max_chars - overlap, 1)
     for para in paragraphs:
@@ -79,6 +79,8 @@ def create_knowledge_document(
         updated_by=current_user.name,
         created_at=now,
         updated_at=now,
+        tags=tags,
+        content=content,
     )
     session.add(doc)
     for idx, piece in enumerate(chunks, start=1):
@@ -110,7 +112,7 @@ def list_knowledge_documents(
     if status:
         stmt = stmt.where(KnowledgeDocument.status == status)
     if q and q.strip():
-        pattern = f"/%{q.strip()}%"
+        pattern = f"%{q.strip()}%"
         stmt = stmt.where(
             or_(
                 KnowledgeDocument.title.ilike(pattern),
@@ -119,3 +121,34 @@ def list_knowledge_documents(
             )
         )
     return list(session.scalars(stmt.order_by(KnowledgeDocument.updated_at.desc())).all())
+
+
+def update_knowledge_status(
+    session: Session, current_user: User, doc_id: str, status: str
+) -> KnowledgeDocument:
+    stmt = select(KnowledgeDocument).where(
+        KnowledgeDocument.id == doc_id, KnowledgeDocument.tenant_id == current_user.tenant_id
+    )
+    doc = session.scalars(stmt)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="知识库文档不存在")
+
+    doc.status = status
+    doc.updated_by = current_user.name
+    doc.updated_at = datetime.now(timezone.utc)
+    session.commit()
+    session.refresh(doc)
+    return doc
+
+
+def delete_knowledge_document(session: Session, current_user: User, doc_id: str) -> None:
+    """删除知识库文档，并由数据库外键级联删除其关联的所有切片"""
+    stmt = select(KnowledgeDocument).where(
+        KnowledgeDocument.id == doc_id, KnowledgeDocument.tenant_id == current_user.tenant_id
+    )
+    doc = session.scalars(stmt)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="知识库文档不存在")
+
+    session.delete(doc)
+    session.commit()

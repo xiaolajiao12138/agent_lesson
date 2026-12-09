@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
-KnowledgeCategory = Literal["order", "after_sales", "refund", "shipping", "tichet"]
+KnowledgeCategory = Literal["order", "after_sales", "refund", "shipping", "ticket"]
 KnowledgeStatus = Literal["enabled", "draft"]
 
 
@@ -25,3 +25,7 @@ class KnowledgeDocResult(BaseModel):
     @classmethod
     def restore_utc(cls, value: datetime) -> datetime:
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+class KnowledgeStatusUpdate(BaseModel):
+    status: KnowledgeStatus
