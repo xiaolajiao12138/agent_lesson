@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 
 from ...db import Database
 from ...models.user import User
@@ -10,6 +10,8 @@ from ...schemas.base import ApiResponse
 from ...schemas.knowledge import (
     KnowledgeCategory,
     KnowledgeDocResult,
+    KnowledgeRecallInput,
+    KnowledgeRecallItem,
     KnowledgeStatus,
     KnowledgeStatusUpdate,
 )
@@ -18,13 +20,14 @@ from ...services.knowledge import (
     delete_knowledge_document,
     extract_text,
     list_knowledge_documents,
+    recall_knowledge_chunks,
     update_knowledge_status,
 )
 from .auth import get_current_user
 
 upload_file_router = APIRouter(prefix="/knowledge", tags=["知识库"])
 
-ALLOWED_EXTENSIONS = {".md", ".markdown", ".txt"}
+ALLOWED_EXTENSIONS = {".md", ".markdown", ".txt", ".pdf"}
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
@@ -44,6 +47,7 @@ def get_knowledge_list(
 @upload_file_router.post("/upload", response_model=ApiResponse[KnowledgeDocResult])
 async def upload_file(
     session: Database,
+    request: Request,
     file: Annotated[UploadFile, File(description="知识库文档")],
     title: Annotated[str, Form(min_length=1, max_length=60)],
     category: Annotated[KnowledgeCategory, Form()] = "order",
@@ -83,6 +87,7 @@ async def upload_file(
         status=status,
         tags=[t.strip() for t in parsed_tags if t.strip()][:8],
         content=content,
+        settings=request.app.state.settings,
     )
     return ApiResponse(data=KnowledgeDocResult.model_validate(doc), message="文档上传成功")
 
@@ -108,3 +113,16 @@ def remove_knowledge_document(
 ) -> ApiResponse[None]:
     delete_knowledge_document(session, current_user, doc_id)
     return ApiResponse(data=None, message="文档已删除")
+
+
+@upload_file_router.post("/recall", response_model=ApiResponse[list[KnowledgeRecallItem]])
+def recall_knowledge(
+    payload: KnowledgeRecallInput,
+    request: Request,
+    session: Database,
+    current_user: User = Depends(get_current_user),
+) -> ApiResponse[list[KnowledgeRecallItem]]:
+    items = recall_knowledge_chunks(
+        session, current_user, payload.query, payload.top_k, settings=request.app.state.settings
+    )
+    return ApiResponse(data=[KnowledgeRecallItem.model_validate(item) for item in items])

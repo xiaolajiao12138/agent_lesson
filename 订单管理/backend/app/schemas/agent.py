@@ -136,6 +136,20 @@ class DashaapproveArgs(BaseModel):
     )
 
 
+class SearchKnowledgeArgs(BaseModel):
+    """知识库检索工具入参，租户范围与启用状态由后端强制过滤"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+    query: str = Field(
+        min_length=1,
+        max_length=200,
+        description="用于检索知识库的关键词或问题，例如【七天无理由运费】【退款到账时间】【密码复杂度要求】",
+    )
+    # 为什么默认只取3条，且上限设为5
+    # 召回过多低相关切片既浪费token，又容易稀释大模型的注意力导致答偏
+    top_k: int = Field(default=3, ge=1, le=5, description="最多返回的知识切片数量")
+
+
 class agentticketsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

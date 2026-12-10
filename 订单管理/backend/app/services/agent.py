@@ -6,9 +6,10 @@ from openai.types.chat import ChatCompletionToolParam
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
+from ..core.config import Settings
 from ..models.order import Order
 from ..models.user import User
-from ..schemas.agent import DashaapproveArgs, DashorderArgs
+from ..schemas.agent import DashaapproveArgs, DashorderArgs, SearchKnowledgeArgs
 from ..schemas.order import orderstatus
 
 # 单次提问允许的最大模型交互轮次（例如：查工具 -> 再查工具 -> 输出最终答案）。
@@ -39,6 +40,14 @@ ORDER_TOOL: list[ChatCompletionToolParam] = [
             "parameters": DashaapproveArgs.model_json_schema(),
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_knowledgeArgs",
+            "description": "检索企业已启用的知识库文档，（如退换货，退款，发货时效，工单规则，内部规范等），回答政策，流程或制度类问题前应先调用此工具",
+            "parameters": SearchKnowledgeArgs.model_json_schema(),
+        },
+    },
 ]
 
 AGENT_RULES = (
@@ -62,6 +71,8 @@ AGENT_RULES = (
     "查询工单时不要调用 lookup_orders，也不要创建或审批工单；不要用订单号代替工单编号。"
     "若工具不可用或查询失败，说明无法获取实时结果，引导用户到审批中心查看，不要编造工单或审批状态。"
     "订单金额和状态可能随时变化，用户再次查询订单时，应优先重新调用 lookup_orders 获取最新结果。"
+    "当用户咨询退换货，退款，发货时效，工单流程或企业规范等政策/知识类问题时，优先调用SearchKnowledgeArgs检索知识库，并严格依据返回的snippets回答，不要编造未查到的规定"
+    "仅解答政策或制度问题时，route设为answer，order_id设为null，若用户同时明确要求退款，或退换货或转人工，则将route设为transfer"
 )
 STREAM_SYSTEM_PROMPT = AGENT_RULES + (
     "查询工单列表、状态或待审核工单时，先发起 approve_tickets 工具调用（若已提供），收到结果后再输出正文。"
@@ -147,7 +158,11 @@ def approve_tickets(
 
 
 def execute_order_tool(
-    name: str, arguments: str, session: Session, current_user: User
+    name: str,
+    arguments: str,
+    session: Session,
+    current_user: User,
+    settings: Settings | None = None,
 ) -> tuple[str, set[str]]:
     """统一分发并校验大模型发起的工具调用。
 
@@ -162,7 +177,31 @@ def execute_order_tool(
         elif name == "lookup_orders":
             args = DashorderArgs.model_validate_json(arguments)
             return lookup_orders(session, current_user, args.order_ref)
+        elif name == "search_knowledgeArgs":
+            args = SearchKnowledgeArgs.model_validate_json(arguments)
+            return search_knowledge(
+                session, current_user, args.query, args.top_k, settings=settings
+            )
         else:
             raise ValueError("未知工具")
     except (ValueError, TypeError):
         return json.dumps({"error": "工具名称或参数无效"}, ensure_ascii=False), set()
+
+
+def search_knowledge(
+    session: Session,
+    current_user: User,
+    query: str,
+    top_k: int = 3,
+    settings: Settings | None = None,
+) -> tuple[str, set[str]]:
+    """只读检索当前租户已启用的知识库切片，
+    为什么第二个返回值必须是空集合set()
+    第二个返回值会被并入visible_ids（合法订单ID白名单）
+    知识库文档ID不是订单ID，绝不能混进visible_ids
+    """
+    from .knowledge import recall_knowledge_chunks
+
+    items = recall_knowledge_chunks(session, current_user, query, top_k, settings=settings)
+    result = {"matches": items, "found": len(items) > 0}
+    return json.dumps(result, ensure_ascii=False), set()

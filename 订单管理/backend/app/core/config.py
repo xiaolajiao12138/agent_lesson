@@ -3,9 +3,10 @@
 知识对应：环境变量、dataclass、Path、字典覆盖、布尔值解析。
 优先级由低到高：学习仓库 .env → 项目 .env → backend/.env → 当前进程环境变量。
 """
+
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
-import os
 
 from dotenv import dotenv_values
 
@@ -26,6 +27,7 @@ def parse_bool(value: str) -> bool:
 @dataclass(frozen=True, slots=True)
 class Settings:
     """frozen=True 表示加载后不可随意改配置；repr=False 避免打印对象时暴露密钥。"""
+
     app_name: str = "订单管理 · 后端框架"
     debug: bool = False
     database_url: str = f"sqlite:///{(BACKEND_DIR / 'data/orders.db').as_posix()}"
@@ -33,6 +35,7 @@ class Settings:
     openai_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     openai_model: str = "qwen-plus"
     model_timeout: float = 60.0
+    embedding_model: str = "text-embedding-v3"
     cors_origins: tuple[str, ...] = ("http://127.0.0.1:5174", "http://localhost:5174")
 
     @property
@@ -46,7 +49,9 @@ class Settings:
 
         for path in (PROJECT_DIR.parent / ".env", PROJECT_DIR / ".env", BACKEND_DIR / ".env"):
             if path.is_file():
-                values.update({key: value for key, value in dotenv_values(path).items() if value is not None})
+                values.update(
+                    {key: value for key, value in dotenv_values(path).items() if value is not None}
+                )
         values.update(os.environ)
         defaults = cls()
         return cls(
@@ -57,5 +62,12 @@ class Settings:
             openai_base_url=values.get("DASHSCOPE_BASE_URL", defaults.openai_base_url).rstrip("/"),
             openai_model=values.get("QWEN_MODEL", defaults.openai_model),
             model_timeout=float(values.get("ORDER_MODEL_TIMEOUT", "60")),
-            cors_origins=tuple(origin.strip() for origin in values.get("ORDER_CORS_ORIGINS", ",".join(defaults.cors_origins)).split(",") if origin.strip()),
+            embedding_model=values.get("QWEN_EMBEDDING_MODEL", defaults.embedding_model),
+            cors_origins=tuple(
+                origin.strip()
+                for origin in values.get(
+                    "ORDER_CORS_ORIGINS", ",".join(defaults.cors_origins)
+                ).split(",")
+                if origin.strip()
+            ),
         )

@@ -216,6 +216,7 @@ async def stream_agent_answer(
                             "message": {
                                 "approve_tickets": "正在查询工单",
                                 "lookup_orders": "正在查询订单",
+                                "search_knowledgeArgs": "正在检索知识库",
                             }.get(tool_name, "正在查询")
                         },
                     )
@@ -225,6 +226,7 @@ async def stream_agent_answer(
                         call["function"]["arguments"],
                         session,
                         current_user,
+                        request.app.state.settings,
                     )
                     visible_ids.update(ids)
                     tool_result = json.loads(observation)
@@ -252,7 +254,9 @@ async def stream_agent_answer(
         logger.exception("流式问答模型请求失败")
         yield sse("error", {"code": 502, "message": "问答模型暂时不可用，请重试"})
     except ValueError:
-        logger.exception("流式问答输出校验失败，模型原始输出=%r", locals().get("answer") and answer.raw_output)
+        logger.exception(
+            "流式问答输出校验失败，模型原始输出=%r", locals().get("answer") and answer.raw_output
+        )
         yield sse("error", {"code": 502, "message": "未能获得完整有效的回答，请重试"})
     except Exception:
         logger.exception("流式问答处理失败")
