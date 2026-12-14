@@ -1,4 +1,21 @@
-"""订单客服问答：工具只读取登录用户的订单，模型不直接访问数据库。"""
+"""订单客服问答与人工工单路由：工具只读取登录用户的订单，模型不直接访问数据库。
+
+【模块作用】
+- 提供智能客服核心交互入口：流式问答（SSE）、历史会话列表查询、单会话消息详情回放。
+- 提供转人工闭环入口：客户幂等提交工单、工单列表筛选、工单详情查询、管理员审批工单。
+- 严格遵守“路由层薄、服务层厚”的分层设计：路由层只负责参数校验、身份注入、HTTP 响应封装，
+  具体事务控制、大模型编排、会话锁与工单状态机全部委托给 `services/` 层处理。
+
+【核心架构权衡（为什么这样设计）】
+1. 依赖注入鉴权（`Depends(get_current_user)`）：
+   - 替代方案：全局鉴权中间件（需手动维护白名单路径）或在每个函数里手动解析 Header。
+   - 选用原因：FastAPI 依赖注入可精确到单个路由，自动把 `User` 对象注入函数参数并写入 OpenAPI 文档，
+     同时确保身份信息 100% 来自后端凭证而非前端伪造的请求体字段。
+2. 统一响应包（`response_model=ApiResponse[...]`）：
+   - 替代方案：直接返回裸模型对象或手写 `dict`。
+   - 选用原因：自动执行 Pydantic 字段裁剪与序列化校验，防止数据库 ORM 敏感字段意外泄漏，
+     且前端只需一套统一的 `{code, message, data}` 拦截逻辑即可解析所有接口。
+"""
 
 from typing import Annotated
 
@@ -25,6 +42,9 @@ from ...services.conversations import begin_turn, owned_conversation, saved_mess
 from ...services.tickets import approve_ticket, create_ticket, list_tickets, read_ticket
 from .auth import get_current_user
 
+# 将同一协作链路拆成两个独立 APIRouter（/agent 与 /tickets）：
+# - 作用：在保持“客服问答 -> 转人工工单”逻辑内聚在同一文件的同时，对外暴露语义清晰的 REST 资源路径和 Swagger 分组标签。
+# - 替代方案：也可以拆到单独的 tickets.py 路由文件；当前工单接口数量少，放一起便于学习对照完整客服闭环。
 agent_router = APIRouter(prefix="/agent", tags=["智能客服"])
 ticket_router = APIRouter(prefix="/tickets", tags=["人工工单"])
 
@@ -38,9 +58,19 @@ async def agentanswer_stream(
 ) -> StreamingResponse:
     """流式大模型问答接口（SSE）。
 
-    为什么用流式（StreamingResponse + text/event-stream）而不是普通 JSON 响应：
+    【作用是什么】
+    - 接收用户提问与可选的历史会话 ID，开启一轮受并发锁保护的会话上下文，
+      并通过 Server-Sent Events（SSE）持续向前端推送工具调用状态与增量生成的回答文本。
+
+    【类似的方法 / 替代方案】
+    1. 普通一次性 JSON 接口：等模型与工具全部跑完再返回，实现最简单，但首字延迟高（TTFT 差），容易触发网关超时。
+    2. WebSocket 全双工长连接：支持双向实时通信（如语音对话、随时打断插话），但需要维护连接状态、心跳重连与代理升级，架构更重。
+    3. HTTP 短轮询（提交任务拿 task_id -> 前端定时轮询结果）：兼容性最好，但请求冗余、实时打字机体验差。
+
+    【为什么用流式（StreamingResponse + text/event-stream）而不是其他方案】
     - 大模型生成 + 工具调用耗时较长，普通接口会让前端长时间白屏等待，也容易触发网关超时。
-    - 流式接口可以边查工具边推送状态提示（status）、边生成边推送增量正文（delta），并支持前端随时中断。
+    - 客服问答本质是“客户端发一次请求 -> 服务端单向流式推回”，SSE 基于纯 HTTP，无需额外协议握手、天然适配浏览器 `fetch` 流式读取，
+      可以边查工具边推送状态提示（status）、边生成边推送增量正文（delta），并支持前端通过 `AbortController` 随时中断。
     """
     # 为什么先检查 llm_client 是否存在再进入 StreamingResponse：
     # - 一旦返回 StreamingResponse，HTTP 状态码就固定为 200 了，无法再返回标准 HTTP 503 错误。
@@ -64,7 +94,17 @@ async def agentanswer_stream(
 
 @agent_router.get("/conversations", response_model=ApiResponse[list[ConversationSummary]])
 def conversation_list(session: Database, current_user: User = Depends(get_current_user)):
-    """查询当前登录用户的历史会话列表（按最近活跃时间倒序）。"""
+    """查询当前登录用户的历史会话列表（按最近活跃时间倒序）。
+
+    【作用是什么】
+    - 为左侧历史会话栏提供摘要列表（含会话 ID、标题、活跃时间等），不包含具体聊天消息明细以减少传输体积。
+
+    【类似的方法 / 替代方案】
+    - 多租户隔离方面：类似方案还有独立数据库（Database-per-Tenant）或独立 Schema（Schema-per-Tenant）；
+      本项目采用“共享表 + 行级 `tenant_id` & `user_id` 过滤”，最适合轻量 SQLite 架构，运维和迁移成本最低。
+    - 数据裁剪方面：替代方案是做完整的分页接口（`page/page_size` 或游标分页）；
+      当前侧边栏展示最近 100 条已完全满足学习与常规使用场景，实现更简洁。
+    """
     rows = session.scalars(
         select(Conversation)
         .where(
@@ -88,11 +128,21 @@ def conversation_detail(
     session: Database,
     current_user: User = Depends(get_current_user),
 ):
-    """查询单个会话的完整消息记录（含系统消息、工具调用与最终回答，便于前端恢复和问题排查）。"""
-    # 通过 owned_conversation 校验归属权：不校验的话，别人猜到 conversation_id 就能偷看聊天记录。
+    """查询单个会话的完整消息记录（含系统消息、工具调用与最终回答，便于前端恢复和问题排查）。
+
+    【作用是什么】
+    - 用户点击历史会话或刷新页面时，按 `conversation_id` 拉取会话元信息与按时间顺序排列的全部消息。
+
+    【类似的方法 / 替代方案】
+    - 可用 SQLAlchemy ORM 关系属性（`relationship` + `selectinload`）一次预加载会话与消息；
+      这里显式分成 `owned_conversation`（校验归属）+ `saved_messages`（按序查消息）两步，
+      数据流向透明，新手更容易看懂权限校验和 SQL 查询各自发生在哪一行。
+    """
+    # 通过 owned_conversation 校验归属权：不校验的话，别人猜到 conversation_id 就能偷看聊天记录（典型 IDOR 越权漏洞）。
     row = owned_conversation(session, current_user, conversation_id)
     return ApiResponse(
         data=ConversationDetail(
+            # 先把会话 ORM 对象校验并序列化为摘要字典，再解包拼接 messages 字段，避免手工重复映射每个基础字段。
             **ConversationSummary.model_validate(row).model_dump(),
             messages=[
                 SavedChatMessage.model_validate(item) for item in saved_messages(session, row.id)
@@ -108,7 +158,22 @@ def agenttickets(
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
     current_user: User = Depends(get_current_user),
 ) -> ApiResponse[agentticketsResult]:
-    """用户提交转人工申请后创建工单，不依赖大模型服务是否可用。"""
+    """用户提交转人工申请后创建工单，不依赖大模型服务是否可用。
+
+    【作用是什么】
+    - 接收用户问题描述与可选订单 ID，结合请求头中的 `Idempotency-Key` 幂等创建待审批工单，返回新建或已存在的工单记录。
+    - 故意与大模型客户端解耦：即使 LLM API 故障或欠费，客户依然可以顺利转人工，保障客服兜底链路可用。
+
+    【类似的方法 / 替代方案】
+    1. 仅靠前端按钮禁用（Loading 防抖）：无法防止网络超时重试、双击绕过或刷新后重发，可靠性不足。
+    2. 后端基于 Redis 分布式锁 / 请求体哈希短时去重：引入额外缓存中间件，且需要自己判断“相同内容到底是重试还是用户真想再提一单”。
+    3. 业界标准的 `Idempotency-Key` HTTP 请求头（如 Stripe/支付宝模式）：由客户端为每次提交意图生成唯一键，
+       后端结合数据库唯一约束保证同一键只建一单、网络重试安全回放。
+
+    【为什么要用这个方法】
+    - 无需 Redis 等外部组件，仅凭请求头 + SQLite 唯一索引就能实现工业级的写接口幂等性，非常适合学习分布式防重设计。
+    """
+    # FastAPI 的 min_length=1 只校验字符串长度，拦不住纯空格（如 "   "），因此必须 strip 后二次校验。
     idempotency_key = idempotency_key.strip()
     if not idempotency_key:
         raise HTTPException(status_code=422, detail="Idempotency-Key 不能为空")
@@ -123,6 +188,16 @@ def ticket_list(
     status: str | None = Query(default=None, description="工单状态"),
     current_user: User = Depends(get_current_user),
 ) -> ApiResponse[list[agentticketsResult]]:
+    """按条件查询当前登录用户可见的工单列表。
+
+    【作用是什么】
+    - 支持按工单 ID/编号模糊搜索以及按工单状态精确筛选。
+    - 权限隔离在服务层 `list_tickets -> visible_tickets` 内自动生效：普通客户只看自己的工单，管理员可看本租户全部工单。
+
+    【类似的方法 / 替代方案】
+    - 也可以拆分 `/tickets/my`（客户端）和 `/admin/tickets`（管理端）两套接口，或者使用 POST 传复杂查询条件 JSON。
+    - 当前筛选维度少且语义纯粹是“读取资源”，用 RESTful `GET + Query` 参数最标准，也方便浏览器调试和代理缓存语义表达。
+    """
     return ApiResponse(
         data=[
             agentticketsResult.model_validate(row)
@@ -137,6 +212,15 @@ def ticket_detail(
     session: Database,
     current_user: User = Depends(get_current_user),
 ) -> ApiResponse[agentticketsResult | None]:
+    """按工单 ID 或展示编号（如 TKT-...）查询单条工单详情。
+
+    【作用是什么】
+    - 用于前端详情抽屉或按编号精准查单；查询范围同样受当前用户的角色与租户边界限制。
+
+    【类似的方法 / 替代方案】
+    - 查不到记录时，严格 REST 风格通常会抛出 `HTTPException(404)`；
+      这里返回 `200 + ApiResponse(data=None)`，让前端可以直接把“未查到”当成空态展示，而不会触发全局 HTTP 错误弹窗。
+    """
     ticket = read_ticket(session, current_user, ticket_id)
     if ticket is None:
         return ApiResponse(data=None)
@@ -148,11 +232,23 @@ def ticket_detail(
 def approveticket(
     payload: approveInput, session: Database, current_user: User = Depends(get_current_user)
 ) -> ApiResponse[agentticketsResult]:
+    """管理员审批工单接口（支持通过与拒绝，并携带乐观锁版本号防并发覆盖）。
+
+    【作用是什么】
+    - 接收待审批的 `ticket_id`、可选拒绝原因 `reject_reason` 及前端读取到的工单版本号 `version`，
+      调用服务层 `approve_ticket` 执行角色校验、状态机流转（`pending_review -> approved/rejected`）和并发冲突检查。
+
+    【类似的方法 / 替代方案】
+    1. 拆分为两个动作路由：`POST /tickets/{id}/approve` 和 `POST /tickets/{id}/reject`，语义更明确。
+    2. 在同一个请求体里显式增加布尔字段 `approved: bool` 与 `reject_reason: str | None`。
+    - 当前方案通过“是否填写拒绝原因”自动推导通过/拒绝，减少了前端表单字段数量，简化了单弹窗审批交互。
+    """
     sub_reject_reason = payload.reject_reason.strip()
     sub_ticket_id = payload.ticket_id.strip()
     if not sub_ticket_id:
         raise HTTPException(status_code=422, detail="ticket_id 不能为空")
-    # 如果拒绝原因为空，则认为是审批通过；否则认为是审批拒绝
+    # 如果拒绝原因为空，则认为是审批通过；否则认为是审批拒绝。
+    # 同时透传 expected_version=payload.version 给服务层做乐观锁比对，避免两名管理员同时审批同一工单。
     if not sub_reject_reason:
         return ApiResponse(
             data=approve_ticket(
