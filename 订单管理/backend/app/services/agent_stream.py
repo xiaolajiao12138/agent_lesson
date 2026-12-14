@@ -40,6 +40,7 @@
 
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 
 from anyio import CancelScope
@@ -55,12 +56,26 @@ from .agent import (
     ORDER_TOOL,
     STREAM_FORMAT_RULE,
     STREAM_SYSTEM_PROMPT,
+    approve_tickets,
     execute_order_tool,
+    lookup_orders,
 )
 from .conversations import ChatTurn, append_message, complete_turn, fail_turn
 from .json_stream import StreamAnswerParser
 
 logger = logging.getLogger(__name__)
+
+# 订单列表白名单
+_ORDER_LIST_RE = re.compile(
+    r"(?:帮我|请帮我|请)?(?:查询|查看|查一下|查下|看看|列出)?(?:一下)?(?:我的|全部|所有)?订单(?:列表|记录|有哪些|信息)?"
+)
+
+# 工单列表白名单（支持查工单列表/状态/进度，天然排除“提交工单/建单/转人工”）
+_TICKET_LIST_RE = re.compile(
+    r"(?:帮我|请帮我|请)?(?:查询|查看|查一下|查下|看看|列出)?(?:一下)?(?:我的|全部|所有)?工单(?:列表|记录|有哪些|状态|进度)?"
+)
+
+_TICKET_STATUS_LABELS = {"pengding_review": "待审批", "approved": "已通过", "rejected": "已驳回"}
 
 
 def sse(event: str, data: dict) -> str:
@@ -147,6 +162,18 @@ def _is_ticket_query(message: str, messages: list[dict]) -> bool:
                     return False
                 return isinstance(data, dict) and "tickets" in data
     return False
+
+
+def is_order_ticket(message: str, messages: list[dict]):
+    # 大模型挂了,判断数据是否在本地数据库,
+    # 用户消息去空格
+    # 判断用户提出的问题中是否包含这些文字,如果是那么就不能靠降级来回答用户问题
+    text = message.strip().rstrip("。！!?？")
+    if _ORDER_LIST_RE.fullmatch(text):
+        return "order"
+    if _TICKET_LIST_RE.fullmatch(text):
+        return "ticket"
+    return None
 
 
 async def stream_agent_answer(
@@ -394,6 +421,22 @@ async def stream_agent_answer(
     # - 转为结构化 `error` 事件可让前端精准弹窗提示用户重试，同时后端用 logger.exception 保留完整堆栈便于排障。
     except OpenAIError:
         logger.exception("流式问答模型请求失败")
+        vaildateanswer = is_order_ticket(payload.message, messages)
+        if not partial_text and vaildateanswer is not None:
+            try:
+                # 同步查库放进线程池，避免阻塞 FastAPI 异步事件循环
+                fallback_text = await run_in_threadpool(
+                    fallback_message, vaildateanswer, session, current_user
+                )
+                result = AgentResult(route="answer", order_id=None, message=fallback_text)
+                if turn is not None:
+                    # 必须落库并把 turn.finished 置为 True，否则 finally 会误标成 interrupted
+                    result = await run_in_threadpool(complete_turn, session, turn, result)
+                yield sse("delta", {"content": result.message})
+                yield sse("done", result.model_dump())
+                return
+            except Exception:
+                logger.exception("模型不可用时的本地降级查询失败")
         yield sse("error", {"code": 502, "message": "问答模型暂时不可用，请重试"})
     except ValueError:
         # 记录模型原始输出 `answer.raw_output`，这是排查提示词跑偏、JSON 格式损坏或订单越权拦截的关键现场证据。
@@ -425,3 +468,39 @@ async def stream_agent_answer(
                     "回答中断或生成失败",
                     "interrupted",
                 )
+
+
+def fallback_message(kind: str, session: Session, current_user: User) -> str:
+    # 判断用户提出的是走订单的方法还是工单的方法
+    if kind == "order":
+        # 调用订单方法
+        raw_json, _ = lookup_orders(session, current_user, None)
+        # 格式化数据
+        data = json.loads(raw_json)
+        # 查看数据是否有orders订单,如果没有就返回空数组
+        orders = data.get("orders", [])
+        if not orders:
+            return "问答模型不可用,已为你查询数据库,当前暂无订单记录"
+        lines = [
+            f"- {item['order_no']} |{item['status_label']}| 金额:{item['amount']}"
+            for item in orders
+        ]
+        if data.get("truncated"):
+            lines.append("仅展示前10条订单")
+        return "问答模型不可用，已为你直接查询到以下订单：\n" + "\n".join(lines)
+    if kind == "ticket":
+        raw_json, _ = approve_tickets(session, current_user, None)
+        # 格式化数据
+        data = json.loads(raw_json)
+        # 查看数据是否有orders订单,如果没有就返回空数组
+        tickets = data.get("tickets", [])
+        if not tickets:
+            return "问答模型不可用,已为你查询数据库,当前暂无订单记录"
+        lines = [
+            f"- {item['code']} |{_TICKET_STATUS_LABELS.get(item['status'], item['status'])} | {item['question']}"
+            for item in tickets
+        ]
+        if data.get("truncated"):
+            lines.append("仅展示前10条工单")
+        return "问答模型暂时不可用，已为你直接查询到以下工单：\n" + "\n".join(lines)
+    raise ValueError(f"不支持的降级查询类型:{kind}")
