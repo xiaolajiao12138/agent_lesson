@@ -32,13 +32,19 @@
 import json
 
 from openai.types.chat import ChatCompletionToolParam
-from sqlalchemy import or_, select
+from sqlalchemy import Float, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..core.config import Settings
 from ..models.order import Order
 from ..models.user import User
-from ..schemas.agent import DashaapproveArgs, DashorderArgs, SearchKnowledgeArgs
+from ..schemas.agent import (
+    DashaapproveArgs,
+    DashorderArgs,
+    Search_order_summaryArgs,
+    Search_ticket_summaryArgs,
+    SearchKnowledgeArgs,
+)
 from ..schemas.order import orderstatus
 
 # =============================================================================
@@ -58,6 +64,13 @@ MAX_AGENT_TURNS = 4
 #   （例如把 "paid" 误译成“已付款/已完成”而非业务规定的“待发货”）。
 ORDER_STATUS_LABELS = {member.name: member.value for member in orderstatus}
 ORDER_STATUS_LABELS.update({member.value: member.value for member in orderstatus})
+
+# 工单审批状态英文枚举 -> 标准中文展示标签映射，供工单统计工具统一输出口径。
+TICKET_STATUS_LABELS = {
+    "pending_review": "待审批",
+    "approved": "已通过",
+    "rejected": "已驳回",
+}
 
 # =============================================================================
 # 2. Function Calling（Tool Calling）工具声明清单
@@ -98,6 +111,30 @@ ORDER_TOOL: list[ChatCompletionToolParam] = [
             "parameters": SearchKnowledgeArgs.model_json_schema(),
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_order_summaryArgs",
+            "description": (
+                "统计当前登录用户自己的订单汇总数据，返回总订单数、总金额以及按状态分组的数量和金额。"
+                "当用户询问订单总数、一共花了多少钱、总金额、或某状态/各状态分别有多少单时调用；"
+                "若需要查看具体订单号或订单明细，请使用 lookup_orders。"
+            ),
+            "parameters": Search_order_summaryArgs.model_json_schema(),
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_ticket_summaryArgs",
+            "description": (
+                "统计当前登录用户可见范围内的工单汇总数量，返回工单总数以及按状态（待审批、已通过、已驳回）分组的数量。"
+                "当用户询问工单总数、各状态工单有多少条、或待审核/已通过/已驳回工单数量统计时调用；"
+                "若需要查看具体工单编号、问题内容或驳回原因明细，请使用 approve_tickets。"
+            ),
+            "parameters": Search_ticket_summaryArgs.model_json_schema(),
+        },
+    },
 ]
 
 # =============================================================================
@@ -132,6 +169,10 @@ AGENT_RULES = (
     "订单金额和状态可能随时变化，用户再次查询订单时，应优先重新调用 lookup_orders 获取最新结果。"
     "当用户咨询退换货，退款，发货时效，工单流程或企业规范等政策/知识类问题时，优先调用SearchKnowledgeArgs检索知识库，并严格依据返回的snippets回答，不要编造未查到的规定"
     "仅解答政策或制度问题时，route设为answer，order_id设为null，若用户同时明确要求退款，或退换货或转人工，则将route设为transfer"
+    "当用户询问订单总数、总金额、消费汇总或各状态订单数量分布时，优先调用 get_order_summary 统计，不要仅凭 lookup_orders 的部分明细自行估算；"
+    "回答订单统计结果时严格依据 get_order_summary 返回的数字和 status_label，无订单时如实告知暂无订单，仅解答统计问题时将 route 设为 answer、order_id 设为 null。"
+    "当用户询问工单总数或各状态（待审批、已通过、已驳回）工单数量统计时，优先调用 search_ticket_summaryArgs 获取精确汇总，不要仅凭 approve_tickets 的前 10 条明细自行估算；"
+    "回答工单统计结果时严格依据 search_ticket_summaryArgs 返回的数字和 status_label，无工单时如实告知暂无工单，仅解答工单统计问题时将 route 设为 answer、order_id 设为 null。"
 )
 STREAM_SYSTEM_PROMPT = AGENT_RULES + (
     "查询工单列表、状态或待审核工单时，先发起 approve_tickets 工具调用（若已提供），收到结果后再输出正文。"
@@ -285,6 +326,12 @@ def execute_order_tool(
             return search_knowledge(
                 session, current_user, args.query, args.top_k, settings=settings
             )
+        elif name == "search_order_summaryArgs":
+            args = Search_order_summaryArgs.model_validate_json(arguments)
+            return search_order_summary(session, current_user, args.status)
+        elif name == "search_ticket_summaryArgs":
+            args = Search_ticket_summaryArgs.model_validate_json(arguments)
+            return search_ticket_summary(session, current_user, args.status)
         else:
             # 拦截模型幻觉编造的未知工具名，交由下方 except 转为可恢复的错误 Observation。
             raise ValueError("未知工具")
@@ -320,4 +367,94 @@ def search_knowledge(
 
     items = recall_knowledge_chunks(session, current_user, query, top_k, settings=settings)
     result = {"matches": items, "found": len(items) > 0}
+    return json.dumps(result, ensure_ascii=False), set()
+
+
+def search_order_summary(
+    session: Session, current_user: User, status: str | None
+) -> tuple[str, set[str]]:
+    # from .tickets import read_ticket
+    # 查询订单的状态,汇总金额和订单id总数
+    query = select(Order.status, func.count(Order.id), func.sum(cast(Order.money, Float))).where(
+        Order.username == current_user.username
+    )
+    # 如果大模型传了具体状态
+    if status:
+        query = query.where(Order.status == status)
+    # 因为是三列元组(状态,数量,金额),所以必须要用session.execute().all()
+    rows = session.execute(query.group_by(Order.status)).all()
+    by_status = []
+    total_count = 0
+    total_amount = 0
+    by_status = [
+        {
+            "status": row_status,
+            "status_label": ORDER_STATUS_LABELS.get(row_status, "未知状态"),
+            "count": int(count or 0),
+            "amount": round(float(amount or 0), 2),
+        }
+        for row_status, count, amount in rows
+    ]
+    total_count = sum(item["count"] for item in by_status)
+    total_amount = round(sum(item["amount"] for item in by_status), 2)
+    result = {
+        "filter_status": status,
+        "total_count": total_count,
+        "total_amount": round(total_amount, 2),
+        "by_status": by_status,
+    }
+    return json.dumps(result, ensure_ascii=False), set()
+
+
+def search_ticket_summary(
+    session: Session, current_user: User, status: str | None
+) -> tuple[str, set[str]]:
+    """只读统计当前登录用户可见范围内的工单总数及各状态工单数量分布。
+
+    【作用是什么】
+    响应大模型的 `search_ticket_summaryArgs` 工具调用，通过 SQL `GROUP BY tickets.status`
+    在数据库层直接按工单状态（待审批、已通过、已驳回）聚合计数，解决 `approve_tickets` 最多只返回 10 条明细无法精确统计总数的问题。
+
+    【类似的方法 / 替代方案】
+    - 调用 `list_tickets` 把全部工单实体加载进 Python 内存再用 `collections.Counter` 计数（工单量大时内存与传输开销高）。
+
+    【为什么要用这个方法】
+    1. 数据库原生 `GROUP BY` 最多只返回 3 行聚合结果（对应 3 种工单状态），无论千条还是十万条工单都保持常数级内存开销；
+    2. 严格对齐 `tickets.visible_tickets` 的多租户 + 角色行级权限隔离：强制限定 `tenant_id`，且非 `admin` 角色仅统计本人提交的工单；
+    3. 第二个返回值固定为空集合 `set()`，避免非订单 ID 混入上游 `visible_ids` 订单防幻觉白名单。
+    """
+    from ..models.ticket import Ticket
+    from .tickets import check_role
+
+    # 1. 校验角色合法性，并按“同租户 + 非管理员仅限本人”构造数据隔离条件
+    check_role(current_user)
+    query = select(Ticket.status, func.count(Ticket.id)).where(
+        Ticket.tenant_id == current_user.tenant_id
+    )
+    if current_user.role != "admin":
+        query = query.where(Ticket.customer_id == current_user.id)
+
+    # 2. 若大模型指定了具体状态枚举，则按该状态过滤
+    if status:
+        query = query.where(Ticket.status == status)
+
+    # 3. 执行 GROUP BY 分组聚合，返回 (工单状态, 数量) 二元组列表
+    rows = session.execute(query.group_by(Ticket.status)).all()
+
+    # 4. 组装各状态小计与总工单数
+    by_status = [
+        {
+            "status": row_status,
+            "status_label": TICKET_STATUS_LABELS.get(row_status, "未知状态"),
+            "count": int(count or 0),
+        }
+        for row_status, count in rows
+    ]
+    total_count = sum(item["count"] for item in by_status)
+
+    result = {
+        "filter_status": status,
+        "total_count": total_count,
+        "by_status": by_status,
+    }
     return json.dumps(result, ensure_ascii=False), set()

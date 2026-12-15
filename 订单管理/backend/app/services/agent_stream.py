@@ -75,7 +75,7 @@ _TICKET_LIST_RE = re.compile(
     r"(?:帮我|请帮我|请)?(?:查询|查看|查一下|查下|看看|列出)?(?:一下)?(?:我的|全部|所有)?工单(?:列表|记录|有哪些|状态|进度)?"
 )
 
-_TICKET_STATUS_LABELS = {"pengding_review": "待审批", "approved": "已通过", "rejected": "已驳回"}
+_TICKET_STATUS_LABELS = {"pending_review": "待审批", "approved": "已通过", "rejected": "已驳回"}
 
 
 def sse(event: str, data: dict) -> str:
@@ -368,6 +368,8 @@ async def stream_agent_answer(
                                 "approve_tickets": "正在查询工单",
                                 "lookup_orders": "正在查询订单",
                                 "search_knowledgeArgs": "正在检索知识库",
+                                "search_order_summaryArgs": "正在统计订单数据",
+                                "search_ticket_summaryArgs": "正在统计工单数据",
                             }.get(tool_name, "正在查询")
                         },
                     )
@@ -384,6 +386,8 @@ async def stream_agent_answer(
                     visible_ids.update(ids)
                     tool_result = json.loads(observation)
                     if tool_name == "approve_tickets" and "tickets" in tool_result:
+                        answering_tickets = True
+                    if tool_name == "search_ticket_summaryArgs" and "total_count" in tool_result:
                         answering_tickets = True
                     if "orders" in tool_result:
                         last_orders = tool_result
@@ -495,7 +499,7 @@ def fallback_message(kind: str, session: Session, current_user: User) -> str:
         # 查看数据是否有orders订单,如果没有就返回空数组
         tickets = data.get("tickets", [])
         if not tickets:
-            return "问答模型不可用,已为你查询数据库,当前暂无订单记录"
+            return "问答模型不可用,已为你查询数据库,当前暂无工单记录"
         lines = [
             f"- {item['code']} |{_TICKET_STATUS_LABELS.get(item['status'], item['status'])} | {item['question']}"
             for item in tickets

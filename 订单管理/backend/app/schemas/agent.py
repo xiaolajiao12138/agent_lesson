@@ -322,3 +322,49 @@ class approveInput(BaseModel):
     ticket_id: str = Field(description="工单 ID")
     tenant_id: str = Field(description="租户 ID")
     version: int = Field(description="工单版本号")
+
+
+class Search_order_summaryArgs(BaseModel):
+    """订单统计工具入参；用户身份由后端登录态决定，不接受模型传 username/user_id"""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+    status: Literal["pending_payment", "paid", "shipped", "completed", "cancelled"] | None = Field(
+        default=None,
+        description=(
+            "可选订单状态筛选。统计全部订单时传 null；"
+            "用户指定状态时按枚举传入：待付款=pending_payment，待发货=paid，"
+            "已发货=shipped，已完成=completed，已取消=cancelled。"
+        ),
+        examples=[None, "paid"],
+    )
+
+
+# class order_summaryInput(BaseModel):
+
+
+# class order_summaryResult(BaseModel):
+
+
+class Search_ticket_summaryArgs(BaseModel):
+    """工单汇总统计工具入参；租户隔离与角色可见范围由后端登录态强制决定，不接受模型传用户或租户标识。
+
+    【作用是什么】
+    为大模型调用 `search_ticket_summaryArgs` 工单统计工具提供严格的参数契约与 JSON Schema 枚举约束。
+
+    【类似的方法 / 替代方案】
+    - 不定义独立 Schema，复用 `DashaapproveArgs` 或允许模型传入自由文本状态词（容易因同义词不统一导致 SQL 过滤漏数据）。
+
+    【为什么要用这个方法】
+    通过 `Literal["pending_review", "approved", "rejected"] | None` + `strict=True` + `extra="forbid"`，
+    一方面引导大模型把“待审核/已通过/已驳回”精准映射为标准枚举，另一方面阻断多余幻觉字段。
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+    status: Literal["pending_review", "approved", "rejected"] | None = Field(
+        default=None,
+        description=(
+            "可选工单状态筛选。统计全部可见工单时传 null；"
+            "用户指定状态时按枚举传入：待审批/待审核=pending_review，已通过=approved，已驳回=rejected。"
+        ),
+        examples=[None, "pending_review"],
+    )
