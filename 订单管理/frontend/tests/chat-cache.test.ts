@@ -15,7 +15,7 @@ const backend = vi.hoisted(() => ({
 vi.mock('../src/api', () => ({ api: backend }));
 vi.mock('../src/stores/auth', async () => {
   const { reactive } = await import('vue');
-  return { auth: reactive({ user: null }), logout: vi.fn() };
+  return { auth: reactive({ user: null }), logout: vi.fn(), logoutWithServer: vi.fn() };
 });
 vi.mock('../src/stores/notice', () => ({ notify: vi.fn(), showError: vi.fn() }));
 
@@ -143,8 +143,11 @@ describe('聊天页 KeepAlive 缓存', () => {
   it('退出登录后重新登录同一账号也不复用旧记录', async () => {
     const { router, page } = await openChat();
     await send(page);
+    expect(backend.orders).toHaveBeenCalledTimes(1);
     auth.user = null;
     await router.push('/login'); await flushPromises();
+    // 退出瞬间销毁缓存但不重建子页面，绝不额外发起无权限的 orders 请求
+    expect(backend.orders).toHaveBeenCalledTimes(1);
     auth.user = { ...customer };
     await router.push('/chat'); await flushPromises();
     expect(page.findAll('.message')).toHaveLength(0);

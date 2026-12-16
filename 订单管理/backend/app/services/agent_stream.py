@@ -486,7 +486,7 @@ def fallback_message(kind: str, session: Session, current_user: User) -> str:
         if not orders:
             return "问答模型不可用,已为你查询数据库,当前暂无订单记录"
         lines = [
-            f"- {item['order_no']} |{item['status_label']}| 金额:{item['amount']}"
+            f"- {item['order_no']}｜{item['status_label']}｜金额:{item['amount']}"
             for item in orders
         ]
         if data.get("truncated"):

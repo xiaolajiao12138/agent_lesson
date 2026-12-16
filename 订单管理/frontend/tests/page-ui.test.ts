@@ -10,7 +10,7 @@ import ChatView from '../src/views/ChatView.vue';
 
 const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), tickets: vi.fn(), ticket: vi.fn(), answerStream: vi.fn(), conversations: vi.fn(), conversation: vi.fn() }));
 vi.mock('../src/api', () => ({ api: backend }));
-vi.mock('../src/stores/auth', () => ({ auth: { user: { id: 'admin-1', name: '测试管理员', role: 'admin' } }, logout: vi.fn() }));
+vi.mock('../src/stores/auth', () => ({ auth: { user: { id: 'admin-1', name: '测试管理员', role: 'admin' } }, logout: vi.fn(), logoutWithServer: vi.fn() }));
 vi.mock('../src/stores/notice', () => ({ notify: vi.fn(), showError: vi.fn() }));
 
 // 数据只供测试组件的接口边界使用，运行时仍访问真实后端。

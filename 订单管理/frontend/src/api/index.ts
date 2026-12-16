@@ -29,6 +29,7 @@ export const api = {
   login: (data: LoginInput): Promise<LoginResult> =>
     http.post<LoginResult>({ url: "/auth/login", data }, { withToken: false }),
   me: (): Promise<User> => http.get<User>({ url: "/auth/me" }),
+  logout: (): Promise<null> => http.post<null>({ url: "/auth/logout" }),
   conversations: (): Promise<ConversationSummary[]> => http.get({ url: '/agent/conversations' }),
   conversation: (id: string): Promise<ConversationDetail> => http.get({ url: `/agent/conversations/${idPath(id)}` }),
   createOrder: (data: { order: string; money: string }) =>

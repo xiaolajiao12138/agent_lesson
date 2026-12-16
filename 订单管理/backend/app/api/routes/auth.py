@@ -24,6 +24,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import select
 
+from ...core.security import hash_password, verify_password
 from ...db import Database
 from ...models.user import User
 from ...schemas.auth import LoginInput, LoginResult, UserView
@@ -79,8 +80,15 @@ def login(payload: LoginInput, session: Database) -> ApiResponse[LoginResult]:
     with session.begin():
         user = session.scalars(select(User).where(User.username == payload.username)).one_or_none()
         # 故意把“用户不存在”和“密码错误”合并为同一条报错提示，防止攻击者通过错误差异枚举有效账号。
-        if user is None or user.password != payload.password:
+        # if user is None or user.password != payload.password:
+        #     raise HTTPException(status_code=401, detail="账号或密码错误")
+        if user is None:
             raise HTTPException(status_code=401, detail="账号或密码错误")
+        ok, needs_upgrade = verify_password(payload.password, user.password)
+        if not ok:
+            raise HTTPException(status_code=401, detail="账号或密码错误")
+        if needs_upgrade:
+            user.password = hash_password(payload.password)
         # 使用 uuid4().hex 生成 128 位随机不透明令牌，并加上 tok_ 前缀便于日志识别。
         token = f"tok_{uuid4().hex}"
         user.access_token = token
@@ -98,3 +106,10 @@ def read_me(current_user: User = Depends(get_current_user)) -> ApiResponse[UserV
     - 通过 `UserView.model_validate(current_user)` 自动过滤掉 `password`、`access_token` 等敏感数据库字段。
     """
     return ApiResponse(data=UserView.model_validate(current_user))
+
+
+@auth_router.post("/logout", response_model=ApiResponse[None])
+def logout(session: Database, current_user: User = Depends(get_current_user)) -> ApiResponse[None]:
+    current_user.access_token = None
+    session.commit()
+    return ApiResponse(data=None)

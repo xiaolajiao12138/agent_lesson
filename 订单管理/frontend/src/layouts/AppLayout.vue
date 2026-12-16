@@ -1,12 +1,18 @@
 <script setup lang="ts">
-import { computed, h, ref } from 'vue';
+import { computed, h, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { NAvatar, NButton, NMenu } from 'naive-ui';
 import type { MenuOption } from 'naive-ui';
-import { auth, logout } from '../stores/auth';
+import { auth, logoutWithServer } from '../stores/auth';
+import { useChatStore } from '../stores/chat';
 import Icon from '../components/Icon.vue';
 const route = useRoute(), router = useRouter();
+const chat = useChatStore();
 const mobileOpen = ref(false);
+// 退出登录清空 auth.user 时同步重置聊天缓存，同时配合下方 v-if="auth.user" 避免重建页面触发无权限请求。
+watch(() => auth.user, (user) => {
+  if (!user) chat.clear();
+});
 // 更换身份时销毁整组缓存，避免复用上一位用户的聊天实例。
 const chatCacheKey = computed(() => JSON.stringify([
   auth.user?.tenant_id ?? null, auth.user?.id ?? null,
@@ -22,7 +28,17 @@ const menus = computed<MenuOption[]>(() => [
   label: () => h(RouterLink, { to: item.path, onClick: () => { mobileOpen.value = false; } }, { default: () => item.title }),
   icon: () => h(Icon, { name: item.icon }),
 })));
-function signOut() { logout(); router.push('/login'); }
+const signingOut = ref(false);
+async function signOut() {
+  if (signingOut.value) return;
+  signingOut.value = true;
+  try {
+    await logoutWithServer();
+  } finally {
+    signingOut.value = false;
+    await router.push('/login');
+  }
+}
 </script>
 
 <template>
@@ -35,15 +51,15 @@ function signOut() { logout(); router.push('/login'); }
       <nav aria-label="工作空间导航"><NMenu :value="route.path" :options="menus" inverted :indent="16" /></nav>
       <div class="sidebar-bottom">
         <div class="help-card"><Icon name="headset" /><strong>每个问题，都有回应</strong><p>从订单咨询到人工处理，<br>让服务流程清晰可见。</p></div>
-        <div class="sidebar-user"><NAvatar round :size="35">{{ auth.user?.name.slice(0, 1) }}</NAvatar><div class="grow"><strong>{{ auth.user?.name }}</strong><small>{{ auth.user?.role === 'admin' ? '管理员' : '客户账号' }}</small></div><NButton quaternary circle color="#c6d3ed" aria-label="退出登录" title="退出登录" @click="signOut"><template #icon><Icon name="logout" :size="18" /></template></NButton></div>
+        <div class="sidebar-user"><NAvatar round :size="35">{{ auth.user?.name.slice(0, 1) }}</NAvatar><div class="grow"><strong>{{ auth.user?.name }}</strong><small>{{ auth.user?.role === 'admin' ? '管理员' : '客户账号' }}</small></div><NButton quaternary circle color="#c6d3ed" aria-label="退出登录" title="退出登录" :loading="signingOut" @click="signOut"><template #icon><Icon name="logout" :size="18" /></template></NButton></div>
       </div>
     </aside>
     <main class="workspace">
-      <header class="topbar"><div class="breadcrumb"><NButton class="mobile-menu" quaternary circle aria-label="展开菜单" aria-controls="workspace-navigation" :aria-expanded="mobileOpen" @click="mobileOpen = !mobileOpen"><template #icon><Icon name="menu" /></template></NButton><span>工作台</span><span class="slash">/</span><strong>{{ route.meta.title }}</strong></div><div class="topbar-right"><span class="environment"><span></span>接口联调</span><span class="topbar-divider"></span><span class="topbar-name">{{ auth.user?.name }}</span><NAvatar round :size="28">{{ auth.user?.name.slice(0, 1) }}</NAvatar></div></header>
+      <header class="topbar"><div class="breadcrumb"><NButton class="mobile-menu" quaternary circle aria-label="展开菜单" aria-controls="workspace-navigation" :aria-expanded="mobileOpen" @click="mobileOpen = !mobileOpen"><template #icon><Icon name="menu" /></template></NButton><span>工作台</span><span class="slash">/</span><strong>{{ route.meta.title }}</strong></div><div class="topbar-right"><span class="environment"><span></span>接口联调</span><span class="topbar-divider"></span><span class="topbar-name">{{ auth.user?.name }}</span><NAvatar round :size="28">{{ auth.user?.name.slice(0, 1) }}</NAvatar><NButton size="small" quaternary :loading="signingOut" @click="signOut"><template #icon><Icon name="logout" :size="16" /></template>退出登录</NButton></div></header>
       <div class="mode-banner live"><Icon name="shield" :size="16" /><span>数据通过后端接口加载，尚未实现的接口会显示错误。</span></div>
       <div class="page-content">
         <RouterView v-slot="{ Component }">
-          <KeepAlive :key="chatCacheKey" include="ChatView">
+          <KeepAlive v-if="auth.user" :key="chatCacheKey" include="ChatView">
             <component :is="Component" />
           </KeepAlive>
         </RouterView>

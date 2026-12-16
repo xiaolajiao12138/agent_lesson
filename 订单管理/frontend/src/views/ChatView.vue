@@ -91,16 +91,20 @@ async function scrollBottom() {
   }, 0);
 }
 onMounted(async () => {
+  if (!auth.user) return;
+  const generation = conversationGeneration;
   try {
     await chat.initialize(auth.user);
   } catch (error) {
     showError(error);
   }
+  if (!isActive(generation)) return;
   try {
     orders.value = (await api.orders({ page_size: 100 })).item;
   } catch (error) {
     showError(error);
   }
+  if (!isActive(generation)) return;
   scrollBottom();
 });
 async function send(value?: string) {

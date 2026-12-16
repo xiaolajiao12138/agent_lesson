@@ -25,3 +25,12 @@ export async function ensureProfile() {
   }
 }
 export function logout() { useChatStore(pinia).clear(); clearToken(); auth.user = null; auth.validated = false; localStorage.removeItem(key); }
+export async function logoutWithServer() {
+  try {
+    if (getToken()) await api.logout();
+  } catch {
+    /* 后端令牌已失效或网络异常时，依然继续清理本地登录态，确保用户能正常退出。 */
+  } finally {
+    logout();
+  }
+}

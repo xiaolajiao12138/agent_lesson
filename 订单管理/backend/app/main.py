@@ -32,6 +32,7 @@ from .api.router import router
 from .core.config import Settings
 from .core.errors import register_exception_handlers
 from .core.llm import create_async_openai_client
+from .core.security import hash_password
 from .db import Base, build_engine
 from .models.user import User
 
@@ -95,7 +96,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             User(
                                 id="u-customer-01",
                                 username="customer",
-                                password="123456",
+                                password=hash_password("123456"),
                                 name="测试客户小李",
                                 role="customer",
                                 tenant_id="shop_01",
@@ -103,7 +104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             User(
                                 id="u-admin-01",
                                 username="admin",
-                                password="123456",
+                                password=hash_password("123456"),
                                 name="管理员李总",
                                 role="admin",
                                 tenant_id="shop_01",

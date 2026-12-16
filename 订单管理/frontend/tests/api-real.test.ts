@@ -36,6 +36,16 @@ describe('业务请求统一发送给真实后端', () => {
     expect(received[0]?.url).toBe('/auth/login');
     expect(received[0]?.headers.has('Authorization')).toBe(false);
   });
+  it('退出登录请求携带当前 Bearer Token 发往后端 /auth/logout', async () => {
+    const received: InternalAxiosRequestConfig[] = [];
+    http.getAxios().defaults.adapter = async config => { received.push(config); return reply(config, null); };
+    const result = await api.logout();
+    expect(result).toBeNull();
+    expect(received).toHaveLength(1);
+    expect(received[0]?.method).toBe('post');
+    expect(received[0]?.url).toBe('/auth/logout');
+    expect(received[0]?.headers.get('Authorization')).toBe('Bearer server-issued-token');
+  });
   it('问答接口不可用时直接报错，不返回固定回答', async () => {
     const body = new ReadableStream({
       start(controller) {
