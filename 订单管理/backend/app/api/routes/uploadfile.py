@@ -17,7 +17,17 @@ import json
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 
 from ...db import Database
 from ...models.user import User
@@ -31,10 +41,12 @@ from ...schemas.knowledge import (
     KnowledgeStatusUpdate,
 )
 from ...services.knowledge import (
-    create_knowledge_document,
+    create_pending_knowledge_document,
     delete_knowledge_document,
     extract_text,
+    get_knowledge_document,
     list_knowledge_documents,
+    process_knowledge_document_index,
     recall_knowledge_chunks,
     update_knowledge_status,
 )
@@ -72,6 +84,7 @@ def get_knowledge_list(
 async def upload_file(
     session: Database,
     request: Request,
+    background_tasks: BackgroundTasks,
     file: Annotated[UploadFile, File(description="知识库文档")],
     title: Annotated[str, Form(min_length=1, max_length=60)],
     category: Annotated[KnowledgeCategory, Form()] = "order",
@@ -119,7 +132,7 @@ async def upload_file(
     # 第一步：按后缀提取纯文本（去除 UTF-8 BOM 或解析 PDF 文本层）。
     content = extract_text(raw_bytes, suffix)
     # 第二步：清洗标签（去空格、过滤空项、最多保留 8 个）并在同一事务内写入主文档、切片及向量。
-    doc = create_knowledge_document(
+    doc = create_pending_knowledge_document(
         session,
         current_user,
         title=title.strip(),
@@ -129,7 +142,12 @@ async def upload_file(
         status=status,
         tags=[t.strip() for t in parsed_tags if t.strip()][:8],
         content=content,
-        settings=request.app.state.settings,
+    )
+    background_tasks.add_task(
+        process_knowledge_document_index,
+        request.app.state.sessions,
+        doc.id,
+        request.app.state.settings,
     )
     return ApiResponse(data=KnowledgeDocResult.model_validate(doc), message="文档上传成功")
 
@@ -155,6 +173,14 @@ def patch_knowledge_status(
         data=KnowledgeDocResult.model_validate(doc),
         message="文档已启用" if doc.status == "enabled" else "文档已停用",
     )
+
+
+@upload_file_router.get("/{doc_id}", response_model=ApiResponse[KnowledgeDocResult])
+def get_knowledge_detail(
+    doc_id: str, session: Database, current_user: User = Depends(get_current_user)
+) -> ApiResponse[KnowledgeDocResult]:
+    doc = get_knowledge_document(session, current_user, doc_id)
+    return ApiResponse(data=KnowledgeDocResult.model_validate(doc))
 
 
 @upload_file_router.delete("/{doc_id}", response_model=ApiResponse[None])

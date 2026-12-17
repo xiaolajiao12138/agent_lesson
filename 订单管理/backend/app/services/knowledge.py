@@ -28,7 +28,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pypdf import PdfReader
 from sqlalchemy import delete, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from ..core.config import Settings
 from ..core.llm import create_openai_client
@@ -187,6 +187,99 @@ def create_knowledge_document(
     # 主文档与全部切片在同一次 commit 中原子落盘。
     session.commit()
     session.refresh(doc)
+    return doc
+
+
+def create_pending_knowledge_document(
+    session: Session,
+    current_user: User,
+    *,
+    title: str,
+    file_name: str,
+    file_size: int,
+    category: str,
+    status: str,
+    tags: list[str],
+    content: str,
+) -> KnowledgeDocument:
+    now = datetime.now(timezone.utc)
+    doc = KnowledgeDocument(
+        id=f"kb-{uuid4().hex[:12]}",
+        tenant_id=current_user.tenant_id,
+        title=title,
+        file_name=file_name,
+        file_size=file_size,
+        category=category,
+        status=status,
+        chunk_count=0,
+        index_status="processing",
+        error_message=None,
+        updated_by=current_user.name,
+        created_at=now,
+        updated_at=now,
+        tags=tags,
+        content=content,
+    )
+    session.add(doc)
+    session.commit()
+    session.refresh(doc)
+    return doc
+
+
+def process_knowledge_document_index(
+    session_factory: sessionmaker[Session], doc_id: str, settings: Settings | None = None
+) -> None:
+    with session_factory() as session:
+        doc = session.get(KnowledgeDocument, doc_id)
+        if doc is None:
+            return
+        title = doc.title
+        content = doc.content
+        tenant_id = doc.tenant_id
+    try:
+        chunks = split_chunks(content)
+        ember_inputs = [f"{title}\n{piece}" for piece in chunks]
+        verctors = embed_texts(ember_inputs, settings)
+        with session_factory() as session:
+            doc = session.get(KnowledgeDocument, doc_id)
+            if doc is None:
+                return
+            now = datetime.now(timezone.utc)
+            session.execute(delete(KnowledgeChunk).where(KnowledgeChunk.document_id == doc.id))
+            for idx, (piece, vec) in enumerate(zip(chunks, verctors), start=1):
+                session.add(
+                    KnowledgeChunk(
+                        document_id=doc.id,
+                        tenant_id=tenant_id,
+                        chunk_index=idx,
+                        content=piece,
+                        created_at=now,
+                        embedding=vec,
+                    )
+                )
+            doc.chunk_count = len(chunks)
+            doc.index_status = "ready"
+            doc.error_message = None
+            doc.updated_at = now
+            session.commit()
+    except Exception as exc:
+        logger.exception("后台构建知识库索引失败 doc_id = %s", doc_id)
+        with session_factory() as session:
+            doc = session.get(KnowledgeDocument, doc_id)
+            if doc is not None:
+                doc.index_status = "failed"
+                doc.error_message = str(exc)[:500]
+                doc.updated_at = datetime.now(timezone.utc)
+                session.commit()
+
+
+def get_knowledge_document(session: Session, current_user: User, doc_id: str) -> KnowledgeDocument:
+    stmt = select(KnowledgeDocument).where(
+        KnowledgeDocument.id == doc_id, KnowledgeDocument.tenant_id == current_user.tenant_id
+    )
+    doc = session.scalar(stmt)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="知识库文档不存在")
     return doc
 
 

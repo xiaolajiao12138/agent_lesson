@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 KnowledgeCategory = Literal["order", "after_sales", "refund", "shipping", "ticket"]
 # 知识库文档上下线状态白名单（enabled 参与检索召回 / draft 草稿不参与召回）
 KnowledgeStatus = Literal["enabled", "draft"]
+KnowledgeIndexStatus = Literal["processing", "ready", "failed"]
 
 
 class KnowledgeDocResult(BaseModel):
@@ -43,6 +44,8 @@ class KnowledgeDocResult(BaseModel):
     content: str
     status: KnowledgeStatus
     chunk_count: int
+    index_status: KnowledgeIndexStatus = "ready"
+    error_message: str | None = None
     updated_at: datetime
     updated_by: str
 
