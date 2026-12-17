@@ -61,6 +61,8 @@ export const api = {
     http.post<Ticket>({ url: "/tickets/review", data }),
   knowledgeList: (params: KnowledgeQuery = {}): Promise<KnowledgeDoc[]> =>
     http.get<KnowledgeDoc[]>({ url: "/knowledge", params }),
+  knowledgeDetail: (id: string): Promise<KnowledgeDoc> =>
+    http.get<KnowledgeDoc>({ url: `/knowledge/${idPath(id)}` }),
   uploadKnowledge: (formData: FormData): Promise<KnowledgeDoc> =>
     http.post<KnowledgeDoc>({
       url: "/knowledge/upload",

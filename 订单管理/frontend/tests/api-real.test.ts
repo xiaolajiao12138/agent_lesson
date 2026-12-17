@@ -74,6 +74,18 @@ describe('业务请求统一发送给真实后端', () => {
     expect(received[0]?.url).toBe('/tickets');
     expect(received[0]?.headers.get('Idempotency-Key')).toBe('request-id-001');
   });
+  it('知识库单文档进度查询发送 GET /knowledge/:id 并携带 Token', async () => {
+    const received: InternalAxiosRequestConfig[] = [];
+    http.getAxios().defaults.adapter = async config => {
+      received.push(config);
+      return reply(config, { id: 'kb-001', index_status: 'ready', chunk_count: 4 });
+    };
+    const result = await api.knowledgeDetail('kb-001');
+    expect(result.index_status).toBe('ready');
+    expect(received[0]?.method).toBe('get');
+    expect(received[0]?.url).toBe('/knowledge/kb-001');
+    expect(received[0]?.headers.get('Authorization')).toBe('Bearer server-issued-token');
+  });
 });
 
 describe('只清理本项目旧的界面体验数据', () => {

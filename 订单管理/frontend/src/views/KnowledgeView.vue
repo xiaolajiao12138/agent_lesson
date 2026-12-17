@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from "vue";
+import { computed, h, onBeforeUnmount, onMounted, ref } from "vue";
 import {
   NAlert,
   NButton,
@@ -24,6 +24,7 @@ import { notify } from "../stores/notice";
 import type {
   KnowledgeCategory,
   KnowledgeDoc,
+  KnowledgeIndexStatus,
   KnowledgeRecallItem,
   KnowledgeStatus,
 } from "../types";
@@ -40,6 +41,12 @@ const categoryLabels: Record<KnowledgeCategory, string> = {
 const statusLabels: Record<KnowledgeStatus, string> = {
   enabled: "已启用",
   draft: "已停用",
+};
+
+const indexStatusLabels: Record<KnowledgeIndexStatus, string> = {
+  processing: "建立索引中…",
+  ready: "索引就绪",
+  failed: "索引失败",
 };
 
 const docs = ref<KnowledgeDoc[]>([]);
@@ -77,9 +84,65 @@ const enabledCount = computed(
 
 const totalChunks = computed(() =>
   docs.value
-    .filter((doc) => doc.status === "enabled")
+    .filter((doc) => doc.status === "enabled" && (doc.index_status ?? "ready") === "ready")
     .reduce((sum, doc) => sum + (doc.chunk_count || 0), 0),
 );
+
+// 串联式 setTimeout 轮询：仅当列表中存在 processing 文档时启动，避免 setInterval 请求堆积与组件卸载后泄漏
+const POLL_INTERVAL_MS = 1500;
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+let unmounted = false;
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function schedulePollingIfNeeded() {
+  if (unmounted || pollTimer !== null) return;
+  const hasProcessing = docs.value.some((doc) => doc.index_status === "processing");
+  if (!hasProcessing) return;
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    void pollProcessingDocs();
+  }, POLL_INTERVAL_MS);
+}
+
+async function pollProcessingDocs() {
+  if (unmounted) return;
+  const targets = docs.value.filter((doc) => doc.index_status === "processing");
+  if (targets.length === 0) return;
+
+  await Promise.all(
+    targets.map(async (target) => {
+      try {
+        const latest = await api.knowledgeDetail(target.id);
+        if (unmounted) return;
+        docs.value = docs.value.map((item) => (item.id === latest.id ? latest : item));
+        if (viewing.value?.id === latest.id) {
+          viewing.value = latest;
+        }
+        if (latest.index_status === "ready") {
+          notify(`文档「${latest.title}」索引构建完成（共 ${latest.chunk_count} 段切片）`);
+        } else if (latest.index_status === "failed") {
+          notify(
+            `文档「${latest.title}」索引构建失败：${latest.error_message || "请检查文件内容后重新上传"}`,
+            "error",
+          );
+        }
+      } catch (error) {
+        // 若轮询期间文档已被删除（404），从本地列表安全移除即可，不反复弹窗打扰用户
+        if (error instanceof Error && "code" in error && error.code === 404) {
+          docs.value = docs.value.filter((item) => item.id !== target.id);
+        }
+      }
+    }),
+  );
+
+  schedulePollingIfNeeded();
+}
 
 function formatSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return "—";
@@ -101,6 +164,8 @@ async function load() {
     });
     if (seq !== loadSeq) return;
     docs.value = list;
+    stopPolling();
+    schedulePollingIfNeeded();
   } catch (error) {
     if (seq !== loadSeq) return;
     errorText.value =
@@ -203,9 +268,13 @@ async function submitUpload() {
       .filter(Boolean)
       .slice(0, 8);
     formData.append("tags", JSON.stringify(tags));
-    await api.uploadKnowledge(formData);
+    const created = await api.uploadKnowledge(formData);
     uploadOpen.value = false;
-    notify(`文档「${title}」上传成功`);
+    notify(
+      created.index_status === "processing"
+        ? `文档「${title}」已上传，后台正在切片与建立索引…`
+        : `文档「${title}」上传成功`,
+    );
     await load();
   } catch (error) {
     uploadError.value =
@@ -322,10 +391,32 @@ const columns: DataTableColumns<KnowledgeDoc> = [
       ),
   },
   {
-    title: "切片数",
+    title: "切片 / 索引",
     key: "chunk_count",
-    width: 90,
-    render: (row) => `${row.chunk_count ?? 0} 段`,
+    width: 150,
+    render: (row) => {
+      const idxStatus = row.index_status ?? "ready";
+      if (idxStatus === "processing") {
+        return h(
+          NTag,
+          { type: "info", size: "small", round: true },
+          { default: () => indexStatusLabels.processing },
+        );
+      }
+      if (idxStatus === "failed") {
+        return h("div", { class: "index-failed-cell" }, [
+          h(
+            NTag,
+            { type: "error", size: "small", round: true, title: row.error_message || undefined },
+            { default: () => indexStatusLabels.failed },
+          ),
+          row.error_message
+            ? h("span", { class: "index-error-hint", title: row.error_message }, row.error_message)
+            : null,
+        ]);
+      }
+      return `${row.chunk_count ?? 0} 段`;
+    },
   },
   {
     title: "状态",
@@ -385,6 +476,11 @@ const columns: DataTableColumns<KnowledgeDoc> = [
 
 onMounted(() => {
   load();
+});
+
+onBeforeUnmount(() => {
+  unmounted = true;
+  stopPolling();
 });
 </script>
 
@@ -499,12 +595,23 @@ onMounted(() => {
 
   <!-- 文档详情 -->
   <Modal v-if="viewing" :title="viewing.title" @close="viewing = null">
+    <NAlert
+      v-if="viewing.index_status === 'failed'"
+      type="error"
+      title="后台索引构建失败"
+      class="form-error"
+    >
+      {{ viewing.error_message || "文档切片或向量化失败，请删除后重新上传。" }}
+    </NAlert>
     <NDescriptions bordered :column="1" size="small">
       <NDescriptionsItem label="原始文件">
         {{ viewing.file_name }}（{{ formatSize(viewing.file_size) }}）
       </NDescriptionsItem>
       <NDescriptionsItem label="所属分类">
         {{ categoryLabels[viewing.category] || viewing.category }}
+      </NDescriptionsItem>
+      <NDescriptionsItem label="索引状态">
+        {{ indexStatusLabels[viewing.index_status ?? "ready"] }}
       </NDescriptionsItem>
       <NDescriptionsItem label="切片数量">
         {{ viewing.chunk_count ?? 0 }} 段
@@ -673,6 +780,20 @@ onMounted(() => {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 2px;
+}
+.index-failed-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.index-error-hint {
+  font-size: 12px;
+  color: #dc2626;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .upload-dropzone {
   width: 100%;
