@@ -32,6 +32,7 @@ from .api.router import router
 from .core.config import Settings
 from .core.errors import register_exception_handlers
 from .core.llm import create_async_openai_client
+from .core.rate_limit import SlidingwindowLimiter
 from .core.security import hash_password
 from .db import Base, build_engine
 from .models.user import User
@@ -136,6 +137,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     # 将实例级配置与会话工厂挂在 app.state 上，而不是模块全局变量，实现多应用实例彻底隔离
     app.state.settings = settings
+    app.state.stream_limiter = SlidingwindowLimiter(limit=20, window_seconds=60)
+    app.state.login_limiter = SlidingwindowLimiter(limit=10, window_seconds=60)
     # sessionmaker(bind=engine, expire_on_commit=False)：
     # 【作用是什么】配置用于创建每个请求独立 Session 的工厂。
     # 【类似的方法】默认 `expire_on_commit=True`（提交后立刻使 ORM 对象所有属性过期）。

@@ -49,12 +49,25 @@ agent_router = APIRouter(prefix="/agent", tags=["智能客服"])
 ticket_router = APIRouter(prefix="/tickets", tags=["人工工单"])
 
 
+def check_stream_rate_limiter(
+    request: Request, current_user: User = Depends(get_current_user)
+) -> User:
+    allowed, retry_after = request.app.state.stream_limiter.allow(current_user.id)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"提问过于频繁，请{retry_after}秒后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    return current_user
+
+
 @agent_router.post("/answer/stream")
 async def agentanswer_stream(
     payload: AgentInput,
     request: Request,
     session: Database,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(check_stream_rate_limiter),
 ) -> StreamingResponse:
     """流式大模型问答接口（SSE）。
 

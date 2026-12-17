@@ -21,7 +21,7 @@
 
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from sqlalchemy import select
 
 from ...core.security import hash_password, verify_password
@@ -62,7 +62,7 @@ def get_current_user(session: Database, authorization: str | None = Header(defau
 
 
 @auth_router.post("/login", response_model=ApiResponse[LoginResult])
-def login(payload: LoginInput, session: Database) -> ApiResponse[LoginResult]:
+def login(payload: LoginInput, session: Database, request: Request) -> ApiResponse[LoginResult]:
     """账号密码登录接口：校验凭据后签发新的随机 Bearer Token 并持久化。
 
     【作用是什么】
@@ -77,6 +77,14 @@ def login(payload: LoginInput, session: Database) -> ApiResponse[LoginResult]:
       当前在 `User` 表存单列 `access_token`，天然实现“新登录自动覆盖旧令牌”的极简设计。
     """
     # 使用显式事务块，把“查用户 -> 写新 Token -> 构造脱敏视图”包裹在同一个原子事务内。
+    client_ip = request.client.host if request.client else "unknown"
+    allowed, retry_after = request.app.state.login_limiter.allow(f"{client_ip}:{payload.username}")
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"登录尝试过于频繁，请{retry_after}秒后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
     with session.begin():
         user = session.scalars(select(User).where(User.username == payload.username)).one_or_none()
         # 故意把“用户不存在”和“密码错误”合并为同一条报错提示，防止攻击者通过错误差异枚举有效账号。
