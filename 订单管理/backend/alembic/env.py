@@ -47,6 +47,10 @@ def run_migrations_online() -> None:
     is_sqlite = connectable.url.get_backend_name() == "sqlite"
 
     with connectable.connect() as connection:
+        if is_sqlite:
+            # 关键：SQLite 的 batch_alter_table 重建表时会执行 DROP TABLE 旧表；
+            # 必须先临时关闭外键（在事务外生效），否则会触发 ON DELETE CASCADE 清空子表数据！
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
@@ -54,6 +58,12 @@ def run_migrations_online() -> None:
         )
         with context.begin_transaction():
             context.run_migrations()
+        if is_sqlite:
+            # 迁移完成后重新开启外键并校验引用完整性，若有破坏外键的数据立刻报错提醒
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(f"迁移后外键完整性校验失败: {violations}")
     connectable.dispose()
 
 
