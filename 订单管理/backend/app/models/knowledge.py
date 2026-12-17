@@ -51,6 +51,12 @@ class KnowledgeDocument(Base):
     # 启用状态（enabled/draft），建索引加速过滤仅启用的知识文档
     status: Mapped[str] = mapped_column(String(16), index=True, default="enabled")
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 文档后台索引状态：ready（已完成）/ processing（后台处理中）/ failed（失败）
+    index_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="ready", server_default="ready"
+    )
+    # 后台解析/向量化失败时的错误原因；正常时为 None
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     updated_by: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
