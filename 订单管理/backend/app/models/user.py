@@ -41,4 +41,5 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(64))
     role: Mapped[str] = mapped_column(String(32))
     tenant_id: Mapped[str] = mapped_column(String(64))
-    access_token: Mapped[str | None] = mapped_column(String(128), index=True, default=None)
+    access_token: Mapped[str | None] = mapped_column(String(512), index=True, default=None)
+    refresh_token_hash: Mapped[str | None] = mapped_column(String(128), default=None)

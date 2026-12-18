@@ -89,6 +89,13 @@ class Settings:
     embedding_model: str = "text-embedding-v3"
     # 使用不可变 tuple 而非 list，与 frozen=True 配合实现“深层只读”，防止外部调用 `.append()` 篡改白名单
     cors_origins: tuple[str, ...] = ("http://127.0.0.1:5174", "http://localhost:5174")
+    jwt_secret: str = field(
+        default="dev-only-order-management-jwt-secret-change-in-prod", repr=False
+    )
+    # 设置Access_token有效期，默认十五分钟
+    access_token_ttl_seconds: int = 900
+    # Refresh_Token有效期：默认七天用于无感续期
+    refresh_token_ttl_seconds: int = 7 * 24 * 3600
 
     @property
     def model_configured(self) -> bool:
@@ -153,5 +160,14 @@ class Settings:
                     "ORDER_CORS_ORIGINS", ",".join(defaults.cors_origins)
                 ).split(",")
                 if origin.strip()
+            ),
+            jwt_secret=values.get("PRDER_JWT_SECRET", defaults.jwt_secret),
+            access_token_ttl_seconds=int(
+                values.get("ORDER_ACCESS_TOKEN_TTL_SECONDS", str(defaults.access_token_ttl_seconds))
+            ),
+            refresh_token_ttl_seconds=int(
+                values.get(
+                    "ORDER_REFRESH_TOKEN_TTL_SECONDS", str(defaults.refresh_token_ttl_seconds)
+                )
             ),
         )
