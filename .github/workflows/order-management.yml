@@ -1,0 +1,97 @@
+# 订单管理 + AI 客服全栈项目 CI 自动质检流水线
+#
+# 【作用是什么】
+# 每次推送代码（push）或提交合并请求（pull_request）到 `订单管理/` 目录时，
+# GitHub 自动在全新的云端 Ubuntu 环境并行拉起「后端质检」和「前端质检」两条流水线：
+# 1. 后端 Job：干净安装依赖 -> 全量编译语法检查 -> 跑全部 pytest -> 校验 OpenAPI 契约未漂移；
+# 2. 前端 Job：严格 npm ci -> 校验 openapi.d.ts 类型未漂移 -> 跑全部 Vitest -> vue-tsc 类型检查与 Vite 打包。
+#
+# 【为什么配置 paths 过滤与并行双 Job】
+# - paths 过滤：仓库根目录包含多个学习项目，仅在 `订单管理/**` 或本配置变动时触发，节省云端构建资源；
+# - 并行双 Job：前后端在两台 Runner 上同时执行，总耗时缩短近一半；
+# - OpenAPI 漂移门禁：一旦修改了后端 Pydantic Schema 却忘了同步前端类型，CI 会立刻标红拦截。
+
+name: Order Management CI
+
+on:
+  push:
+    paths:
+      - "订单管理/**"
+      - ".github/workflows/order-management.yml"
+  pull_request:
+    paths:
+      - "订单管理/**"
+      - ".github/workflows/order-management.yml"
+  # 允许在 GitHub 网页端 Actions 页面手动点“Run workflow”随时触发
+  workflow_dispatch:
+
+# 最小权限原则：CI 只需要读取仓库代码，不授予写仓库权限
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: 后端质检（Python / Pytest / OpenAPI）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: 订单管理/backend
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 安装 Python 3.12 并启用 pip 依赖缓存
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: 订单管理/backend/requirements*.txt
+
+      - name: 安装后端运行与测试依赖
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: 严格语法与警告编译校验
+        run: python -W error -m compileall -q app tests scripts
+
+      - name: 运行全部后端 Pytest 单元测试
+        run: python -m pytest -q
+
+      - name: 校验 OpenAPI 契约未发生漂移
+        run: |
+          python scripts/export_openapi.py
+          git diff --ignore-cr-at-eol --exit-code ../frontend/src/types/openapi.json
+
+  frontend:
+    name: 前端质检（Vue / Vitest / TypeScript）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: 订单管理/frontend
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 安装 Node.js 22 并启用 npm 缓存
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: 订单管理/frontend/package-lock.json
+
+      - name: 按锁文件干净安装前端依赖（npm ci）
+        run: npm ci
+
+      - name: 校验前端 OpenAPI 自动生成类型未漂移
+        run: |
+          npm run gen:api
+          git diff --ignore-cr-at-eol --exit-code src/types/openapi.d.ts
+
+      - name: 运行全部前端 Vitest 单元测试
+        run: npm test
+
+      - name: 运行 TypeScript 严格类型校验与 Vite 生产构建
+        run: npm run build
