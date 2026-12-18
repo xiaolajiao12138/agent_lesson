@@ -1,0 +1,2457 @@
+{
+  "components": {
+    "schemas": {
+      "AgentInput": {
+        "additionalProperties": false,
+        "description": "智能体问答接口（同步问答与 SSE 流式问答）的请求入参模型。\n\n【作用是什么】\n接收本轮用户提问 `message`、可选的历史兼容列表 `history` 以及多轮续聊标识 `conversation_id`。",
+        "properties": {
+          "conversation_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "maxItems": 10,
+            "title": "History",
+            "type": "array"
+          },
+          "message": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "AgentInput",
+        "type": "object"
+      },
+      "ApiResponse_ConversationDetail_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConversationDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[ConversationDetail]",
+        "type": "object"
+      },
+      "ApiResponse_KnowledgeDocResult_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KnowledgeDocResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[KnowledgeDocResult]",
+        "type": "object"
+      },
+      "ApiResponse_LoginResult_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LoginResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[LoginResult]",
+        "type": "object"
+      },
+      "ApiResponse_NoneType_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "title": "Data",
+            "type": "null"
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[NoneType]",
+        "type": "object"
+      },
+      "ApiResponse_OrderResult_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrderResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[OrderResult]",
+        "type": "object"
+      },
+      "ApiResponse_Union_agentticketsResult__NoneType__": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/agentticketsResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[Union[agentticketsResult, NoneType]]",
+        "type": "object"
+      },
+      "ApiResponse_UserView_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[UserView]",
+        "type": "object"
+      },
+      "ApiResponse_agentticketsResult_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/agentticketsResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[agentticketsResult]",
+        "type": "object"
+      },
+      "ApiResponse_list_ConversationSummary__": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ConversationSummary"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[list[ConversationSummary]]",
+        "type": "object"
+      },
+      "ApiResponse_list_KnowledgeDocResult__": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/KnowledgeDocResult"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[list[KnowledgeDocResult]]",
+        "type": "object"
+      },
+      "ApiResponse_list_KnowledgeRecallItem__": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/KnowledgeRecallItem"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[list[KnowledgeRecallItem]]",
+        "type": "object"
+      },
+      "ApiResponse_list_agentticketsResult__": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/agentticketsResult"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[list[agentticketsResult]]",
+        "type": "object"
+      },
+      "Body_upload_file_api_knowledge_upload_post": {
+        "properties": {
+          "category": {
+            "default": "order",
+            "enum": [
+              "order",
+              "after_sales",
+              "refund",
+              "shipping",
+              "ticket"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "description": "知识库文档",
+            "title": "File",
+            "type": "string"
+          },
+          "status": {
+            "default": "enabled",
+            "enum": [
+              "enabled",
+              "draft"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tags": {
+            "default": "[]",
+            "title": "Tags",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 60,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "title"
+        ],
+        "title": "Body_upload_file_api_knowledge_upload_post",
+        "type": "object"
+      },
+      "ChatMessage": {
+        "additionalProperties": false,
+        "description": "客户端传入的单条对话历史消息结构（仅允许普通用户与助手角色）。\n\n【作用是什么】\n校验前端随请求附带的兼容历史消息，阻断客户端伪造系统指令或工具执行结果。",
+        "properties": {
+          "content": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Content",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "ChatMessage",
+        "type": "object"
+      },
+      "ConversationDetail": {
+        "description": "单个会话详情响应模型：继承 `ConversationSummary` 并附带按序排列的消息明细列表。\n\n【为什么用类继承而非复制粘贴字段】\n复用父类的 `from_attributes=True`、基础元数据字段以及 `restore_utc` 校验器，遵循 DRY 原则，\n确保列表视图与详情视图的公共字段定义永远保持一致。",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/SavedChatMessage"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "created_at",
+          "updated_at",
+          "messages"
+        ],
+        "title": "ConversationDetail",
+        "type": "object"
+      },
+      "ConversationSummary": {
+        "description": "侧边栏会话列表项响应模型（对应 `Conversation` 表摘要视图）。\n\n【作用是什么】\n序列化会话的 `id`、`title` 与创建/更新时间，供前端渲染历史会话目录。",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ConversationSummary",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "KnowledgeDocResult": {
+        "description": "知识库文档详情与列表项的统一响应模型（映射 `KnowledgeDocument` ORM 模型）。\n\n【作用是什么】\n借助 `from_attributes=True` 直接从 SQLAlchemy 实体投影出前端展示所需的全部字段，\n并在输出前通过 `restore_utc` 补回 `updated_at` 的 UTC 时区信息。",
+        "properties": {
+          "category": {
+            "enum": [
+              "order",
+              "after_sales",
+              "refund",
+              "shipping",
+              "ticket"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "chunk_count": {
+            "title": "Chunk Count",
+            "type": "integer"
+          },
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "file_name": {
+            "title": "File Name",
+            "type": "string"
+          },
+          "file_size": {
+            "title": "File Size",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "index_status": {
+            "default": "ready",
+            "enum": [
+              "processing",
+              "ready",
+              "failed"
+            ],
+            "title": "Index Status",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "enabled",
+              "draft"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "updated_by": {
+            "title": "Updated By",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "file_name",
+          "file_size",
+          "category",
+          "tags",
+          "content",
+          "status",
+          "chunk_count",
+          "updated_at",
+          "updated_by"
+        ],
+        "title": "KnowledgeDocResult",
+        "type": "object"
+      },
+      "KnowledgeRecallInput": {
+        "description": "知识库后台“召回测试”接口的请求入参模型。\n\n【作用是什么】\n校验测试提问的长度范围（1~500 字）和期望召回切片数量 `top_k`（1~20），\n相比智能体工具的 `top_k <= 5`，后台测试放宽到 20 以便管理员观察更靠后的排序分布与切分效果。",
+        "properties": {
+          "query": {
+            "description": "用户检索问题",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "top_k": {
+            "description": "切片返回数量",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Top K",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query",
+          "top_k"
+        ],
+        "title": "KnowledgeRecallInput",
+        "type": "object"
+      },
+      "KnowledgeRecallItem": {
+        "description": "知识库召回命中单条切片的响应模型。\n\n【作用是什么】\n返回命中的来源文档信息、切片序号、片段正文以及归一化到 `[0, 1]` 区间的相似度得分 `score`。",
+        "properties": {
+          "chunk_index": {
+            "title": "Chunk Index",
+            "type": "integer"
+          },
+          "doc_id": {
+            "title": "Doc Id",
+            "type": "string"
+          },
+          "doc_title": {
+            "title": "Doc Title",
+            "type": "string"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "snippet": {
+            "title": "Snippet",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doc_id",
+          "doc_title",
+          "chunk_index",
+          "snippet",
+          "score"
+        ],
+        "title": "KnowledgeRecallItem",
+        "type": "object"
+      },
+      "KnowledgeStatusUpdate": {
+        "description": "切换知识库文档启用/草稿状态的请求入参模型。\n\n【作用是什么】\n只允许提交 `KnowledgeStatus` 白名单中的合法状态，防止接口被写入任意非法状态字符串。",
+        "properties": {
+          "status": {
+            "enum": [
+              "enabled",
+              "draft"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "KnowledgeStatusUpdate",
+        "type": "object"
+      },
+      "LoginInput": {
+        "additionalProperties": false,
+        "description": "账号密码登录请求入参模型。\n\n【作用是什么】\n校验登录表单中的 `username` 与 `password` 非空且不超长，并通过 `extra=\"forbid\"` 拒绝多余未知字段。",
+        "properties": {
+          "password": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Password",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "title": "LoginInput",
+        "type": "object"
+      },
+      "LoginResult": {
+        "description": "登录成功返回的令牌与用户信息组合模型。\n\n【作用是什么】\n遵循 OAuth2 Bearer 响应惯例，返回 `access_token`、`token_type=\"bearer\"` 以及当前登录用户的 `UserView`，\n让前端一次登录请求即可同时缓存鉴权令牌和用户角色/姓名用于渲染界面，无需再发第二次 `/me` 请求。",
+        "properties": {
+          "access_token": {
+            "title": "Access Token",
+            "type": "string"
+          },
+          "token_type": {
+            "default": "bearer",
+            "title": "Token Type",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserView"
+          }
+        },
+        "required": [
+          "access_token",
+          "user"
+        ],
+        "title": "LoginResult",
+        "type": "object"
+      },
+      "OrderInput": {
+        "additionalProperties": false,
+        "description": "订单查询/提交通用入参模型。\n\n【作用是什么】\n承载订单号过滤、状态过滤、分页参数（`page` / `page_size`）及金额字段，\n并通过 `extra=\"forbid\"` 拒绝未定义的额外输入字段。",
+        "properties": {
+          "money": {
+            "default": 0,
+            "description": "订单金额",
+            "title": "Money",
+            "type": "string"
+          },
+          "order": {
+            "default": "",
+            "description": "订单号，可选",
+            "maxLength": 16,
+            "title": "Order",
+            "type": "string"
+          },
+          "page": {
+            "default": 1,
+            "description": "订单页",
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "default": 10,
+            "description": "订单页码数",
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "status": {
+            "default": "",
+            "description": "订单状态，可选",
+            "maxLength": 32,
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "title": "OrderInput",
+        "type": "object"
+      },
+      "OrderResult": {
+        "description": "订单分页列表响应模型。\n\n【作用是什么】\n封装当前页订单列表 `item`、总记录数 `total`、当前页码 `page` 与每页条数 `page_size`，\n供前端分页表格组件直接计算总页数并渲染数据。",
+        "properties": {
+          "item": {
+            "items": {},
+            "title": "Item",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "item",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "title": "OrderResult",
+        "type": "object"
+      },
+      "OrderUpdateInput": {
+        "additionalProperties": false,
+        "description": "订单修改请求入参模型。\n\n【作用是什么】\n根据订单主键 `id` 更新订单金额与流转状态，同样禁止未知多余字段防止误改归属用户等不可变列。",
+        "properties": {
+          "id": {
+            "description": "数据ID",
+            "title": "Id",
+            "type": "string"
+          },
+          "money": {
+            "default": 0,
+            "description": "订单金额",
+            "title": "Money",
+            "type": "string"
+          },
+          "status": {
+            "description": "订单状态",
+            "maxLength": 32,
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "title": "OrderUpdateInput",
+        "type": "object"
+      },
+      "SavedChatMessage": {
+        "description": "单条已落库会话消息的响应模型（对应 `ConversationMessage` ORM 模型）。\n\n【作用是什么】\n向前端返回某会话下的历史消息记录，包含角色、展示文本、原始模型协议字典与执行状态。",
+        "properties": {
+          "content": {
+            "additionalProperties": true,
+            "title": "Content",
+            "type": "object"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "system",
+              "user",
+              "assistant",
+              "tool"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "complete",
+              "failed",
+              "interrupted"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "role",
+          "message",
+          "content",
+          "status",
+          "created_at"
+        ],
+        "title": "SavedChatMessage",
+        "type": "object"
+      },
+      "TicketEventResult": {
+        "description": "工单流转审计时间线中的单条事件结构（嵌套在 `agentticketsResult.events` 中）。\n\n【作用是什么】\n描述一次工单动作的操作人（`actor`）、动作类型（`action`）、备注说明（`note`）及发生时间。",
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "actor": {
+            "title": "Actor",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "note": {
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "actor",
+          "action",
+          "note",
+          "created_at"
+        ],
+        "title": "TicketEventResult",
+        "type": "object"
+      },
+      "UserView": {
+        "description": "对外安全暴露的用户视图模型（白名单投影）。\n\n【作用是什么】\n允许直接从 SQLAlchemy 的 `User` 对象读取属性，且只保留下面五个公开字段，\n自动过滤掉 `password` 与 `access_token` 等敏感列；同时用 `Literal[\"customer\", \"admin\"]`\n严格校验角色枚举，及早拦截数据库脏数据（如早期拼写错误）。",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "customer",
+              "admin"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "tenant_id": {
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username",
+          "name",
+          "role",
+          "tenant_id"
+        ],
+        "title": "UserView",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      },
+      "agentticketsInput": {
+        "additionalProperties": false,
+        "description": "客户提交“转人工”服务工单的请求入参模型。\n\n【作用是什么】\n校验前端提交的可选关联订单 ID（去除空白并限长 1~64）和必填问题描述 `question`；\n客户身份、租户归属与初始状态全部由后端根据登录态填充，防止前端伪造他人提单。",
+        "properties": {
+          "order_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "关联订单的主键 ID；可不关联订单",
+            "title": "Order Id"
+          },
+          "question": {
+            "description": "用户的问题描述",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "agentticketsInput",
+        "type": "object"
+      },
+      "agentticketsResult": {
+        "description": "工单详情与列表项的统一响应模型（映射 `Ticket` ORM 对象）。\n\n【作用是什么】\n通过 `from_attributes=True` 直接将数据库 `Ticket` 实体序列化为前端所需格式，\n同时自动排除内部幂等键 `idempotency_key` 与 `tenant_id` 等无关内部字段，并还原 `created_at` 的 UTC 时区。",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "customer_id": {
+            "title": "Customer Id",
+            "type": "string"
+          },
+          "customer_name": {
+            "title": "Customer Name",
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/TicketEventResult"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "order_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Order Id"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending_review",
+              "approved",
+              "rejected"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "code",
+          "order_id",
+          "customer_id",
+          "customer_name",
+          "question",
+          "status",
+          "version",
+          "created_at",
+          "events"
+        ],
+        "title": "agentticketsResult",
+        "type": "object"
+      },
+      "approveInput": {
+        "description": "管理员审批（通过/驳回）工单的请求入参模型。\n\n【作用是什么】\n接收目标工单 `ticket_id`、租户 `tenant_id`、驳回原因 `reject_reason` 以及用于乐观锁防并发覆盖的 `version`。",
+        "properties": {
+          "reject_reason": {
+            "description": "驳回原因",
+            "title": "Reject Reason",
+            "type": "string"
+          },
+          "tenant_id": {
+            "description": "租户 ID",
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "ticket_id": {
+            "description": "工单 ID",
+            "title": "Ticket Id",
+            "type": "string"
+          },
+          "version": {
+            "description": "工单版本号",
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reject_reason",
+          "ticket_id",
+          "tenant_id",
+          "version"
+        ],
+        "title": "approveInput",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "仅提供后端框架。业务路由有意留空，请按 docs/接口练习约定.md 自行实现。",
+    "title": "订单管理 · 后端框架",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/agent/answer/stream": {
+      "post": {
+        "description": "流式大模型问答接口（SSE）。\n\n【作用是什么】\n- 接收用户提问与可选的历史会话 ID，开启一轮受并发锁保护的会话上下文，\n  并通过 Server-Sent Events（SSE）持续向前端推送工具调用状态与增量生成的回答文本。\n\n【类似的方法 / 替代方案】\n1. 普通一次性 JSON 接口：等模型与工具全部跑完再返回，实现最简单，但首字延迟高（TTFT 差），容易触发网关超时。\n2. WebSocket 全双工长连接：支持双向实时通信（如语音对话、随时打断插话），但需要维护连接状态、心跳重连与代理升级，架构更重。\n3. HTTP 短轮询（提交任务拿 task_id -> 前端定时轮询结果）：兼容性最好，但请求冗余、实时打字机体验差。\n\n【为什么用流式（StreamingResponse + text/event-stream）而不是其他方案】\n- 大模型生成 + 工具调用耗时较长，普通接口会让前端长时间白屏等待，也容易触发网关超时。\n- 客服问答本质是“客户端发一次请求 -> 服务端单向流式推回”，SSE 基于纯 HTTP，无需额外协议握手、天然适配浏览器 `fetch` 流式读取，\n  可以边查工具边推送状态提示（status）、边生成边推送增量正文（delta），并支持前端通过 `AbortController` 随时中断。",
+        "operationId": "agentanswer_stream_api_agent_answer_stream_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agentanswer Stream",
+        "tags": [
+          "智能客服"
+        ]
+      }
+    },
+    "/api/agent/conversations": {
+      "get": {
+        "description": "查询当前登录用户的历史会话列表（按最近活跃时间倒序）。\n\n【作用是什么】\n- 为左侧历史会话栏提供摘要列表（含会话 ID、标题、活跃时间等），不包含具体聊天消息明细以减少传输体积。\n\n【类似的方法 / 替代方案】\n- 多租户隔离方面：类似方案还有独立数据库（Database-per-Tenant）或独立 Schema（Schema-per-Tenant）；\n  本项目采用“共享表 + 行级 `tenant_id` & `user_id` 过滤”，最适合轻量 SQLite 架构，运维和迁移成本最低。\n- 数据裁剪方面：替代方案是做完整的分页接口（`page/page_size` 或游标分页）；\n  当前侧边栏展示最近 100 条已完全满足学习与常规使用场景，实现更简洁。",
+        "operationId": "conversation_list_api_agent_conversations_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_list_ConversationSummary__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Conversation List",
+        "tags": [
+          "智能客服"
+        ]
+      }
+    },
+    "/api/agent/conversations/{conversation_id}": {
+      "get": {
+        "description": "查询单个会话的完整消息记录（含系统消息、工具调用与最终回答，便于前端恢复和问题排查）。\n\n【作用是什么】\n- 用户点击历史会话或刷新页面时，按 `conversation_id` 拉取会话元信息与按时间顺序排列的全部消息。\n\n【类似的方法 / 替代方案】\n- 可用 SQLAlchemy ORM 关系属性（`relationship` + `selectinload`）一次预加载会话与消息；\n  这里显式分成 `owned_conversation`（校验归属）+ `saved_messages`（按序查消息）两步，\n  数据流向透明，新手更容易看懂权限校验和 SQL 查询各自发生在哪一行。",
+        "operationId": "conversation_detail_api_agent_conversations__conversation_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_ConversationDetail_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Conversation Detail",
+        "tags": [
+          "智能客服"
+        ]
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "description": "账号密码登录接口：校验凭据后签发新的随机 Bearer Token 并持久化。\n\n【作用是什么】\n- 校验用户名与密码，通过后生成新令牌覆盖写入数据库，并返回 `access_token` 及脱敏后的 `UserView`。\n\n【类似的方法 / 替代方案】\n- 事务边界方面：也可以手动写 `try ... session.commit() except ... session.rollback()`；\n  这里使用 `with session.begin():` 上下文管理器，退出代码块时自动提交、遇到异常（含 HTTPException）自动回滚，更简洁且不易遗漏回滚。\n- 密码校验方面：生产环境必须使用 `bcrypt` / `argon2`（如 `passlib`）对密码加盐单向哈希存储和常量时间比对；\n  本学习项目采用明文比对以降低演示账号初始化与排错门槛（切勿直接用于公网生产）。\n- 多端登录方面：若需支持手机+电脑同时在线，应单独建 `user_tokens` 表存多条 Token 与过期时间；\n  当前在 `User` 表存单列 `access_token`，天然实现“新登录自动覆盖旧令牌”的极简设计。",
+        "operationId": "login_api_auth_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_LoginResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Login",
+        "tags": [
+          "登录与身份"
+        ]
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "operationId": "logout_api_auth_logout_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_NoneType_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Logout",
+        "tags": [
+          "登录与身份"
+        ]
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "description": "获取当前登录用户的公开资料。\n\n【作用是什么】\n- 供前端页面刷新或初始化时验证本地保存的 Token 是否仍然有效，并同步最新的用户名、角色、租户等信息。\n- 通过 `UserView.model_validate(current_user)` 自动过滤掉 `password`、`access_token` 等敏感数据库字段。",
+        "operationId": "read_me_api_auth_me_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_UserView_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Me",
+        "tags": [
+          "登录与身份"
+        ]
+      }
+    },
+    "/api/knowledge": {
+      "get": {
+        "description": "查询当前租户的知识库文档列表。\n\n【作用是什么】\n- 按可选关键词（匹配标题/文件名/正文）、业务分类和启用状态筛选当前租户的知识库文档，按更新时间倒序返回。\n- 实际过滤与租户隔离逻辑下沉在 `services.knowledge.list_knowledge_documents` 中。",
+        "operationId": "get_knowledge_list_api_knowledge_get",
+        "parameters": [
+          {
+            "description": "搜索关键词",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "搜索关键词",
+              "title": "Q"
+            }
+          },
+          {
+            "description": "文档分类",
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "文档分类",
+              "title": "Category"
+            }
+          },
+          {
+            "description": "状态筛选",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "状态筛选",
+              "title": "Status"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_list_KnowledgeDocResult__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Knowledge List",
+        "tags": [
+          "知识库"
+        ]
+      }
+    },
+    "/api/knowledge/recall": {
+      "post": {
+        "description": "知识库召回测试接口（RAG 调试台）。\n\n【作用是什么】\n- 输入测试问句 `query` 与期望条数 `top_k`，直接运行混合检索（向量余弦相似度 + 2-gram 关键词匹配），\n  返回命中的文档切片及综合得分，方便运营或开发者在不调用对话大模型的情况下验证切片效果与命中质量。\n\n【类似的方法 / 替代方案】\n- 也可以只在客服对话时被动触发检索、通过后台日志看命中结果；\n- 单独暴露 `/recall` 测试端点是主流知识库产品（如 Dify / FastGPT）的标准实践，能把“检索不准”和“大模型胡说”两个问题解耦排查。",
+        "operationId": "recall_knowledge_api_knowledge_recall_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeRecallInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_list_KnowledgeRecallItem__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Recall Knowledge",
+        "tags": [
+          "知识库"
+        ]
+      }
+    },
+    "/api/knowledge/upload": {
+      "post": {
+        "description": "上传知识库文档 -> 解码文本 -> 自动切片 -> 生成向量 -> 写入数据库。\n\n【作用是什么】\n- 接收前端 `FormData` 提交的文档二进制流和元数据（标题、分类、状态、标签 JSON 字符串），\n  完成格式/空文件/大小校验后，同步提取纯文本并入库切片，接口返回时该文档即可被客服 RAG 检索命中。\n\n【类似的方法 / 替代方案】\n1. 同步入库（当前方案）vs 异步队列入库（Celery / FastAPI BackgroundTasks）：\n   - 异步任务适合几十页大 PDF 或并发批量上传，避免接口等待 Embedding 耗时；\n   - 当前文档体量小，同步入库能让前端立即看到 `chunk_count` 并提示确切解析错误（如加密 PDF / 扫描件），反馈最直接。\n2. `await file.read()` 一次性读入内存 vs 按块 `while chunk := await file.read(1024 * 1024)` 边读边校验大小：\n   - 因为已限制 `MAX_FILE_SIZE = 10 MB`，且后续 `BytesIO` 解析 PDF 也需要完整字节流，一次性读取实现更简洁。\n3. 为什么 `tags` 用 `Form()` 传 JSON 字符串而不是 `list[str]`：\n   - `multipart/form-data` 原生不携带复杂 JSON 类型结构，用 JSON 字符串传输可以稳定表达空数组 `[]` 且与主流前端封装一致。",
+        "operationId": "upload_file_api_knowledge_upload_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_file_api_knowledge_upload_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_KnowledgeDocResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upload File",
+        "tags": [
+          "知识库"
+        ]
+      }
+    },
+    "/api/knowledge/{doc_id}": {
+      "delete": {
+        "description": "删除指定知识库文档及其关联切片。\n\n【作用是什么】\n- 永久移除当前租户下的目标文档及全部切片，释放 SQLite 存储空间并立即从检索候选集中消失。\n\n【类似的方法 / 替代方案】\n- 替代方案是逻辑软删除（增加 `deleted_at` 字段，便于审计恢复）；\n- 本项目已有“停用”状态承担暂存职责，删除动作直接物理清理，保证单机 SQLite 数据库精简、查询逻辑无多余过滤条件。",
+        "operationId": "remove_knowledge_document_api_knowledge__doc_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "doc_id",
+            "required": true,
+            "schema": {
+              "title": "Doc Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_NoneType_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Knowledge Document",
+        "tags": [
+          "知识库"
+        ]
+      },
+      "get": {
+        "operationId": "get_knowledge_detail_api_knowledge__doc_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "doc_id",
+            "required": true,
+            "schema": {
+              "title": "Doc Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_KnowledgeDocResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Knowledge Detail",
+        "tags": [
+          "知识库"
+        ]
+      }
+    },
+    "/api/knowledge/{doc_id}/status": {
+      "patch": {
+        "description": "启用或停用知识库文档。\n\n【作用是什么】\n- 仅切换文档的 `status`（`enabled` / `disabled`），控制该文档切片是否参与客服 RAG 召回。\n\n【类似的方法 / 替代方案】\n- 使用 RESTful `PATCH` 表达局部字段修改，优于 `PUT`（语义为整条文档全量替换）；\n- 通过“停用”代替“删除再重传”，可以在下线过时政策时保留历史向量与记录，随时一键恢复且不重复消耗 Embedding 费用。",
+        "operationId": "patch_knowledge_status_api_knowledge__doc_id__status_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "doc_id",
+            "required": true,
+            "schema": {
+              "title": "Doc Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeStatusUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_KnowledgeDocResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Knowledge Status",
+        "tags": [
+          "知识库"
+        ]
+      }
+    },
+    "/api/order/create": {
+      "post": {
+        "description": "创建新订单：校验必填字段与订单号唯一性后写入默认待支付订单。\n\n【作用是什么】\n- 为当前登录用户新增一条状态初始化为 `pending_payment`（待支付）的订单记录。\n- 账号 `username` 与角色 `role` 直接取自 `current_user`，不信任前端传入的身份信息。\n\n【类似的方法 / 替代方案】\n1. 重复订单号防护：这里是先 `SELECT` 检查再 `INSERT`（Check-Then-Act），在单人低并发学习环境下简单明了；\n   高并发生产场景下需在数据库 `order` 字段加唯一索引，并捕获 `IntegrityError`（可对比 `services/tickets.py` 的幂等写入写法）。\n2. 事务提交：此处使用显式 `session.commit()`，替代方案是用 `with session.begin():`（但注意前面 `get_current_user` 已隐式开启事务，\n   直接 `session.commit()` 刚好复用并提交该事务）。",
+        "operationId": "create_order_api_order_create_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_NoneType_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Order",
+        "tags": [
+          "订单列表"
+        ]
+      }
+    },
+    "/api/order/list": {
+      "post": {
+        "description": "通过 Token 确定当前账号，再按可选的订单号和状态筛选、分页。\n\n【作用是什么】\n- 校验分页边界，组合“所属账号 + 可选订单号 + 可选订单状态”动态查询条件，\n  先统计符合条件的总条数 `total`，再拉取当前页订单列表并返回标准分页结构。\n\n【类似的方法 / 替代方案】\n1. 分页方式：这里用 `OFFSET / LIMIT` 传统页码分页，支持前端任意跳页（第 1、2、5 页），代码直观；\n   当数据量达百万级产生深分页慢查询时，替代方案是游标分页（Keyset Pagination，如 `WHERE id > last_id LIMIT N`）。\n2. 参数校验：也可直接用 Pydantic `Field(ge=1, le=100)` 在 Schema 层拦截；这里在函数体内显式校验并自定义中文报错，便于教学阅读。\n3. 统计总数：替代方案是窗口函数 `func.count().over()` 单次查询同时返回列表与总数，但空页时不易取总数；\n   用 `query.subquery()` 子查询统计最稳妥，能确保 count 条件与列表筛选条件 100% 一致，不会因为漏改一处 where 导致分页总数错乱。",
+        "operationId": "orderlist_api_order_list_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_OrderResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Orderlist",
+        "tags": [
+          "订单列表"
+        ]
+      }
+    },
+    "/api/order/update": {
+      "post": {
+        "description": "更新订单金额与状态（仅允许操作当前登录用户自己的订单）。\n\n【作用是什么】\n- 根据订单主键 `id` 和当前登录账号定位订单，校验金额非空后更新 `money` 与 `status` 并提交事务。\n\n【类似的方法 / 替代方案】\n1. ORM 脏检查更新（本函数采用）：先查出 ORM 对象再修改属性，`session.commit()` 时 SQLAlchemy 自动生成 `UPDATE` SQL，\n   可读性强且顺带完成了“记录是否存在 & 是否属于本人”的校验。\n2. 显式 `update(Order).where(...)` 语句更新：少一次 `SELECT` 往返，适合批量更新或配合乐观锁 `version` 做并发控制\n   （可对比 `services/tickets.py` 中的工单审批更新）。",
+        "operationId": "update_order_api_order_update_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderUpdateInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_NoneType_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Order",
+        "tags": [
+          "订单列表"
+        ]
+      }
+    },
+    "/api/tickets": {
+      "get": {
+        "description": "按条件查询当前登录用户可见的工单列表。\n\n【作用是什么】\n- 支持按工单 ID/编号模糊搜索以及按工单状态精确筛选。\n- 权限隔离在服务层 `list_tickets -> visible_tickets` 内自动生效：普通客户只看自己的工单，管理员可看本租户全部工单。\n\n【类似的方法 / 替代方案】\n- 也可以拆分 `/tickets/my`（客户端）和 `/admin/tickets`（管理端）两套接口，或者使用 POST 传复杂查询条件 JSON。\n- 当前筛选维度少且语义纯粹是“读取资源”，用 RESTful `GET + Query` 参数最标准，也方便浏览器调试和代理缓存语义表达。",
+        "operationId": "ticket_list_api_tickets_get",
+        "parameters": [
+          {
+            "description": "工单ID或编号",
+            "in": "query",
+            "name": "ticket_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "工单ID或编号",
+              "title": "Ticket Id"
+            }
+          },
+          {
+            "description": "工单状态",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "工单状态",
+              "title": "Status"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_list_agentticketsResult__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ticket List",
+        "tags": [
+          "人工工单"
+        ]
+      },
+      "post": {
+        "description": "用户提交转人工申请后创建工单，不依赖大模型服务是否可用。\n\n【作用是什么】\n- 接收用户问题描述与可选订单 ID，结合请求头中的 `Idempotency-Key` 幂等创建待审批工单，返回新建或已存在的工单记录。\n- 故意与大模型客户端解耦：即使 LLM API 故障或欠费，客户依然可以顺利转人工，保障客服兜底链路可用。\n\n【类似的方法 / 替代方案】\n1. 仅靠前端按钮禁用（Loading 防抖）：无法防止网络超时重试、双击绕过或刷新后重发，可靠性不足。\n2. 后端基于 Redis 分布式锁 / 请求体哈希短时去重：引入额外缓存中间件，且需要自己判断“相同内容到底是重试还是用户真想再提一单”。\n3. 业界标准的 `Idempotency-Key` HTTP 请求头（如 Stripe/支付宝模式）：由客户端为每次提交意图生成唯一键，\n   后端结合数据库唯一约束保证同一键只建一单、网络重试安全回放。\n\n【为什么要用这个方法】\n- 无需 Redis 等外部组件，仅凭请求头 + SQLite 唯一索引就能实现工业级的写接口幂等性，非常适合学习分布式防重设计。",
+        "operationId": "agenttickets_api_tickets_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/agentticketsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_agentticketsResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agenttickets",
+        "tags": [
+          "人工工单"
+        ]
+      }
+    },
+    "/api/tickets/review": {
+      "post": {
+        "description": "管理员审批工单接口（支持通过与拒绝，并携带乐观锁版本号防并发覆盖）。\n\n【作用是什么】\n- 接收待审批的 `ticket_id`、可选拒绝原因 `reject_reason` 及前端读取到的工单版本号 `version`，\n  调用服务层 `approve_ticket` 执行角色校验、状态机流转（`pending_review -> approved/rejected`）和并发冲突检查。\n\n【类似的方法 / 替代方案】\n1. 拆分为两个动作路由：`POST /tickets/{id}/approve` 和 `POST /tickets/{id}/reject`，语义更明确。\n2. 在同一个请求体里显式增加布尔字段 `approved: bool` 与 `reject_reason: str | None`。\n- 当前方案通过“是否填写拒绝原因”自动推导通过/拒绝，减少了前端表单字段数量，简化了单弹窗审批交互。",
+        "operationId": "approveticket_api_tickets_review_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/approveInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_agentticketsResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approveticket",
+        "tags": [
+          "人工工单"
+        ]
+      }
+    },
+    "/api/tickets/{ticket_id}": {
+      "get": {
+        "description": "按工单 ID 或展示编号（如 TKT-...）查询单条工单详情。\n\n【作用是什么】\n- 用于前端详情抽屉或按编号精准查单；查询范围同样受当前用户的角色与租户边界限制。\n\n【类似的方法 / 替代方案】\n- 查不到记录时，严格 REST 风格通常会抛出 `HTTPException(404)`；\n  这里返回 `200 + ApiResponse(data=None)`，让前端可以直接把“未查到”当成空态展示，而不会触发全局 HTTP 错误弹窗。",
+        "operationId": "ticket_detail_api_tickets__ticket_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ticket_id",
+            "required": true,
+            "schema": {
+              "title": "Ticket Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_Union_agentticketsResult__NoneType__"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ticket Detail",
+        "tags": [
+          "人工工单"
+        ]
+      }
+    }
+  }
+}

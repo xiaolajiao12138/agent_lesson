@@ -7,7 +7,8 @@
     "dev": "vite --host 127.0.0.1 --port 5174 --strictPort",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4174",
-    "test": "vitest run"
+    "test": "vitest run",
+    "gen:api": "openapi-typescript src/types/openapi.json -o src/types/openapi.d.ts"
   },
   "dependencies": {
     "axios": "1.21.1",
@@ -21,6 +22,7 @@
     "@vitejs/plugin-vue": "6.0.11",
     "@vue/test-utils": "^2.6.0",
     "happy-dom": "^21.0.4",
+    "openapi-typescript": "^7.13.0",
     "typescript": "~5.9.3",
     "vite": "8.4.0",
     "vitest": "5.1.2",
