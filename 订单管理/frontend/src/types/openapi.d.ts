@@ -167,6 +167,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refresh Tokens */
+        post: operations["refresh_tokens_api_auth_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/knowledge": {
         parameters: {
             query?: never;
@@ -928,15 +945,20 @@ export interface components {
         };
         /**
          * LoginResult
-         * @description 登录成功返回的令牌与用户信息组合模型。
+         * @description 登录或刷新成功返回的令牌与用户信息组合模型。
          *
          *     【作用是什么】
-         *     遵循 OAuth2 Bearer 响应惯例，返回 `access_token`、`token_type="bearer"` 以及当前登录用户的 `UserView`，
-         *     让前端一次登录请求即可同时缓存鉴权令牌和用户角色/姓名用于渲染界面，无需再发第二次 `/me` 请求。
+         *     遵循 OAuth2 Bearer 响应惯例，返回短效 `access_token`、长效 `refresh_token`、
+         *     访问令牌有效期 `expires_in`（秒）、`token_type="bearer"` 以及当前登录用户的 `UserView`，
+         *     让前端一次登录或刷新即可同步更新双令牌与用户角色/姓名，无需再发第二次 `/me` 请求。
          */
         LoginResult: {
             /** Access Token */
             access_token: string;
+            /** Expires In */
+            expires_in: number;
+            /** Refresh Token */
+            refresh_token: string;
             /**
              * Token Type
              * @default bearer
@@ -1026,6 +1048,18 @@ export interface components {
              * @description 订单状态
              */
             status: string;
+        };
+        /**
+         * RefreshInput
+         * @description 使用刷新令牌换取新双令牌的请求入参模型。
+         *
+         *     【作用是什么】
+         *     仅接收 `refresh_token` 并做非空与最大长度校验，通过 `extra="forbid"` 拒绝多余字段，
+         *     避免客户端误传未知参数或把过长垃圾数据送入验签与哈希流程。
+         */
+        RefreshInput: {
+            /** Refresh Token */
+            refresh_token: string;
         };
         /**
          * SavedChatMessage
@@ -1391,6 +1425,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_UserView_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_tokens_api_auth_refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RefreshInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_LoginResult_"];
                 };
             };
             /** @description Validation Error */

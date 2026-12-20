@@ -161,7 +161,7 @@ class Settings:
                 ).split(",")
                 if origin.strip()
             ),
-            jwt_secret=values.get("PRDER_JWT_SECRET", defaults.jwt_secret),
+            jwt_secret=values.get("ORDER_JWT_SECRET", defaults.jwt_secret),
             access_token_ttl_seconds=int(
                 values.get("ORDER_ACCESS_TOKEN_TTL_SECONDS", str(defaults.access_token_ttl_seconds))
             ),

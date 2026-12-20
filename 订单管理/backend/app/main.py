@@ -139,6 +139,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.stream_limiter = SlidingwindowLimiter(limit=20, window_seconds=60)
     app.state.login_limiter = SlidingwindowLimiter(limit=10, window_seconds=60)
+    app.state.refresh_limiter = SlidingwindowLimiter(limit=30, window_seconds=60)
     # sessionmaker(bind=engine, expire_on_commit=False)：
     # 【作用是什么】配置用于创建每个请求独立 Session 的工厂。
     # 【类似的方法】默认 `expire_on_commit=True`（提交后立刻使 ORM 对象所有属性过期）。

@@ -19,21 +19,26 @@
   却省去了 JWT 密钥管理、Refresh Token 续期、Redis 吊销表等复杂度，同时天然支持“重新登录即顶掉旧 Token”的即时失效语义。
 """
 
-from uuid import uuid4
+import hmac
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from jwt import PyJWTError
 from sqlalchemy import select
 
+from ...core.config import Settings
+from ...core.jwt import create_access_token, create_refresh_token, decode_token, hash_token
 from ...core.security import hash_password, verify_password
 from ...db import Database
 from ...models.user import User
-from ...schemas.auth import LoginInput, LoginResult, UserView
+from ...schemas.auth import LoginInput, LoginResult, RefreshInput, UserView
 from ...schemas.base import ApiResponse
 
 auth_router = APIRouter(prefix="/auth", tags=["登录与身份"])
 
 
-def get_current_user(session: Database, authorization: str | None = Header(default=None)) -> User:
+def get_current_user(
+    request: Request, session: Database, authorization: str | None = Header(default=None)
+) -> User:
     """FastAPI 依赖项：从 HTTP Authorization 请求头解析 Bearer Token 并返回当前登录用户。
 
     【作用是什么】
@@ -54,11 +59,55 @@ def get_current_user(session: Database, authorization: str | None = Header(defau
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="未登录或缺少Bearer Token")
     token = authorization.removeprefix("Bearer ").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="登录凭证无效或已过期，请重新登录")
     # 按令牌查询对应用户记录；one_or_none() 确保若存在唯一匹配则返回 User，否则返回 None。
+    if token.count(".") == 2:
+        try:
+            claims = decode_token(
+                token, secret=request.app.state.settings.jwt_secret, expected_type="access"
+            )
+        except PyJWTError as exc:
+            raise HTTPException(status_code=401, detail="登录凭证无效或已过期，请重新登录") from exc
+        user = session.get(User, claims["sub"])
+        if (
+            user is None
+            or not user.access_token
+            or not hmac.compare_digest(user.access_token, token)
+        ):
+            raise HTTPException(status_code=401, detail="登录凭证无效或已过期，请重新登录")
+        return user
     user = session.scalars(select(User).where(User.access_token == token)).one_or_none()
     if user is None:
         raise HTTPException(status_code=401, detail="登录凭证无效或已过期，请重新登录")
     return user
+
+
+def _issue_token_pair(user: User, settings: Settings) -> LoginResult:
+    """为用户签发一对新的 Access / Refresh JWT ,并同步更新数据库令牌字段"""
+    access_token = create_access_token(
+        user_id=user.id,
+        role=user.role,
+        tenant_id=user.tenant_id,
+        secret=settings.jwt_secret,
+        ttl_seconds=settings.access_token_ttl_seconds,
+    )
+    refresh_token = create_refresh_token(
+        user_id=user.id,
+        role=user.role,
+        tenant_id=user.tenant_id,
+        secret=settings.jwt_secret,
+        ttl_seconds=settings.refresh_token_ttl_seconds,
+    )
+    user.access_token = access_token
+    user.refresh_token_hash = hash_token(refresh_token)
+    user_view = UserView.model_validate(user)
+    return LoginResult(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_in=settings.access_token_ttl_seconds,
+        user=user_view,
+    )
 
 
 @auth_router.post("/login", response_model=ApiResponse[LoginResult])
@@ -98,11 +147,45 @@ def login(payload: LoginInput, session: Database, request: Request) -> ApiRespon
         if needs_upgrade:
             user.password = hash_password(payload.password)
         # 使用 uuid4().hex 生成 128 位随机不透明令牌，并加上 tok_ 前缀便于日志识别。
-        token = f"tok_{uuid4().hex}"
-        user.access_token = token
-        # 在事务结束（Session 释放/过期属性）之前完成 Pydantic 视图转换，避免 Detached/Expired 属性再次触发查询。
-        user_view = UserView.model_validate(user)
-    return ApiResponse(data=LoginResult(access_token=token, user=user_view))
+        # token = f"tok_{uuid4().hex}"
+        # user.access_token = token
+        # # 在事务结束（Session 释放/过期属性）之前完成 Pydantic 视图转换，避免 Detached/Expired 属性再次触发查询。
+        # user_view = UserView.model_validate(user)
+        settings = request.app.state.settings
+        result = _issue_token_pair(user, settings)
+    return ApiResponse(data=result)
+
+
+@auth_router.post("/refresh", response_model=ApiResponse[LoginResult])
+def refresh_tokens(
+    payload: RefreshInput, session: Database, request: Request
+) -> ApiResponse[LoginResult]:
+    client_ip = request.client.host if request.client else "unknown"
+    allowed, retry_after = request.app.state.refresh_limiter.allow(client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"刷新令牌过于频繁，请{retry_after}秒后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    settings = request.app.state.settings
+    try:
+        claims = decode_token(
+            payload.refresh_token, secret=settings.jwt_secret, expected_type="refresh"
+        )
+    except PyJWTError as exc:
+        raise HTTPException(status_code=401, detail="刷新令牌无效或已过期，请重新登录") from exc
+    incoming_hash = hash_token(payload.refresh_token)
+    with session.begin():
+        user = session.get(User, claims["sub"])
+        if (
+            user is None
+            or not user.refresh_token_hash
+            or not hmac.compare_digest(user.refresh_token_hash, incoming_hash)
+        ):
+            raise HTTPException(status_code=401, detail="刷新令牌无效或已过期，请重新登录")
+        result = _issue_token_pair(user, settings)
+    return ApiResponse(data=result)
 
 
 @auth_router.get("/me", response_model=ApiResponse[UserView])
@@ -119,5 +202,6 @@ def read_me(current_user: User = Depends(get_current_user)) -> ApiResponse[UserV
 @auth_router.post("/logout", response_model=ApiResponse[None])
 def logout(session: Database, current_user: User = Depends(get_current_user)) -> ApiResponse[None]:
     current_user.access_token = None
+    current_user.refresh_token_hash = None
     session.commit()
     return ApiResponse(data=None)

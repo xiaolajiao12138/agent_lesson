@@ -68,7 +68,7 @@ def test_seed_users_store_hashed_passwords_and_can_login(tmp_path):
 
         resp = client.post("/api/auth/login", json={"username": "customer", "password": "123456"})
         assert resp.status_code == 200
-        assert resp.json()["data"]["access_token"].startswith("tok_")
+        assert resp.json()["data"]["access_token"].count(".") == 2
 
 
 def test_legacy_plaintext_password_upgrades_on_login(tmp_path):

@@ -52,13 +52,28 @@ class UserView(BaseModel):
 
 
 class LoginResult(BaseModel):
-    """登录成功返回的令牌与用户信息组合模型。
+    """登录或刷新成功返回的令牌与用户信息组合模型。
 
     【作用是什么】
-    遵循 OAuth2 Bearer 响应惯例，返回 `access_token`、`token_type="bearer"` 以及当前登录用户的 `UserView`，
-    让前端一次登录请求即可同时缓存鉴权令牌和用户角色/姓名用于渲染界面，无需再发第二次 `/me` 请求。
+    遵循 OAuth2 Bearer 响应惯例，返回短效 `access_token`、长效 `refresh_token`、
+    访问令牌有效期 `expires_in`（秒）、`token_type="bearer"` 以及当前登录用户的 `UserView`，
+    让前端一次登录或刷新即可同步更新双令牌与用户角色/姓名，无需再发第二次 `/me` 请求。
     """
 
     access_token: str
+    refresh_token: str
+    expires_in: int
     token_type: str = "bearer"
     user: UserView
+
+
+class RefreshInput(BaseModel):
+    """使用刷新令牌换取新双令牌的请求入参模型。
+
+    【作用是什么】
+    仅接收 `refresh_token` 并做非空与最大长度校验，通过 `extra="forbid"` 拒绝多余字段，
+    避免客户端误传未知参数或把过长垃圾数据送入验签与哈希流程。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    refresh_token: str = Field(min_length=1, max_length=1024)

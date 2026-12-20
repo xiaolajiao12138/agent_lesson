@@ -852,10 +852,18 @@
         "type": "object"
       },
       "LoginResult": {
-        "description": "登录成功返回的令牌与用户信息组合模型。\n\n【作用是什么】\n遵循 OAuth2 Bearer 响应惯例，返回 `access_token`、`token_type=\"bearer\"` 以及当前登录用户的 `UserView`，\n让前端一次登录请求即可同时缓存鉴权令牌和用户角色/姓名用于渲染界面，无需再发第二次 `/me` 请求。",
+        "description": "登录或刷新成功返回的令牌与用户信息组合模型。\n\n【作用是什么】\n遵循 OAuth2 Bearer 响应惯例，返回短效 `access_token`、长效 `refresh_token`、\n访问令牌有效期 `expires_in`（秒）、`token_type=\"bearer\"` 以及当前登录用户的 `UserView`，\n让前端一次登录或刷新即可同步更新双令牌与用户角色/姓名，无需再发第二次 `/me` 请求。",
         "properties": {
           "access_token": {
             "title": "Access Token",
+            "type": "string"
+          },
+          "expires_in": {
+            "title": "Expires In",
+            "type": "integer"
+          },
+          "refresh_token": {
+            "title": "Refresh Token",
             "type": "string"
           },
           "token_type": {
@@ -869,6 +877,8 @@
         },
         "required": [
           "access_token",
+          "refresh_token",
+          "expires_in",
           "user"
         ],
         "title": "LoginResult",
@@ -971,6 +981,23 @@
           "status"
         ],
         "title": "OrderUpdateInput",
+        "type": "object"
+      },
+      "RefreshInput": {
+        "additionalProperties": false,
+        "description": "使用刷新令牌换取新双令牌的请求入参模型。\n\n【作用是什么】\n仅接收 `refresh_token` 并做非空与最大长度校验，通过 `extra=\"forbid\"` 拒绝多余字段，\n避免客户端误传未知参数或把过长垃圾数据送入验签与哈希流程。",
+        "properties": {
+          "refresh_token": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "title": "Refresh Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "refresh_token"
+        ],
+        "title": "RefreshInput",
         "type": "object"
       },
       "SavedChatMessage": {
@@ -1586,6 +1613,47 @@
           }
         },
         "summary": "Read Me",
+        "tags": [
+          "登录与身份"
+        ]
+      }
+    },
+    "/api/auth/refresh": {
+      "post": {
+        "operationId": "refresh_tokens_api_auth_refresh_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_LoginResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh Tokens",
         "tags": [
           "登录与身份"
         ]
