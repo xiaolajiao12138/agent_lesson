@@ -11,6 +11,7 @@ import Icon from "../components/Icon.vue";
 import Modal from "../components/Modal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import { dateTime } from "../utils/format";
+import { renderMarkdown } from "../utils/markdown";
 const chat = useChatStore();
 const { messages, input, busy, restoring, conversationId, title, conversations } = storeToRefs(chat);
 const scroller = ref<HTMLElement | null>(null);
@@ -362,8 +363,11 @@ const transferOrderOptions = computed(() => [
                 </div></template
               >
               <div v-if="message.content" class="answer-content">
-                {{ message.content
-                }}<span
+                <div
+                  class="markdown-body"
+                  v-html="renderMarkdown(message.content, Boolean(message.streaming))"
+                />
+                <span
                   v-if="message.streaming"
                   class="stream-cursor"
                   aria-hidden="true"
@@ -552,9 +556,102 @@ const transferOrderOptions = computed(() => [
 .answer-content {
   color: #4e607b;
   font-size: 0.94rem;
-  line-height: 1.9;
-  white-space: pre-wrap;
+  line-height: 1.75;
   overflow-wrap: anywhere;
+}
+.markdown-body :deep(> :first-child) {
+  margin-top: 0;
+}
+.markdown-body :deep(> :last-child) {
+  margin-bottom: 0;
+}
+.markdown-body :deep(p) {
+  margin: 0.55em 0;
+}
+.markdown-body :deep(h1),
+.markdown-body :deep(h2),
+.markdown-body :deep(h3),
+.markdown-body :deep(h4) {
+  margin: 0.9em 0 0.45em;
+  color: #2f4162;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.markdown-body :deep(h1) { font-size: 1.16rem; }
+.markdown-body :deep(h2) { font-size: 1.08rem; }
+.markdown-body :deep(h3) { font-size: 1rem; }
+.markdown-body :deep(h4) { font-size: 0.95rem; }
+.markdown-body :deep(ul),
+.markdown-body :deep(ol) {
+  margin: 0.5em 0;
+  padding-left: 1.4em;
+}
+.markdown-body :deep(li) {
+  margin: 0.22em 0;
+}
+.markdown-body :deep(strong) {
+  color: #2c3e5e;
+  font-weight: 600;
+}
+.markdown-body :deep(a) {
+  color: #4f67c8;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.markdown-body :deep(blockquote) {
+  margin: 0.65em 0;
+  padding: 6px 12px;
+  border-left: 3px solid #8ea2e0;
+  background: #f5f8ff;
+  color: #556683;
+  border-radius: 0 6px 6px 0;
+}
+.markdown-body :deep(code) {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #eef2fb;
+  color: #3a4f7a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.86em;
+}
+.markdown-body :deep(pre) {
+  margin: 0.7em 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f4f7fc;
+  border: 1px solid #e1e8f5;
+  overflow-x: auto;
+  line-height: 1.55;
+}
+.markdown-body :deep(pre code) {
+  padding: 0;
+  background: transparent;
+  font-size: 0.85rem;
+}
+.markdown-body :deep(table) {
+  display: block;
+  width: 100%;
+  margin: 0.7em 0;
+  border-collapse: collapse;
+  overflow-x: auto;
+  font-size: 0.88rem;
+}
+.markdown-body :deep(th),
+.markdown-body :deep(td) {
+  padding: 6px 10px;
+  border: 1px solid #dce5f4;
+  text-align: left;
+  white-space: nowrap;
+}
+.markdown-body :deep(th) {
+  background: #f3f6fd;
+  color: #36496b;
+  font-weight: 600;
+}
+.markdown-body :deep(hr) {
+  margin: 0.8em 0;
+  border: none;
+  border-top: 1px solid #e3eaf6;
 }
 .answer-placeholder {
   color: #8d9ab0;
