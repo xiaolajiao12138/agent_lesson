@@ -3,7 +3,7 @@ import { reactive } from 'vue';
 import { api } from '../api';
 import { useChatStore } from './chat';
 import { pinia } from './pinia';
-import { clearToken, getToken, setToken, removeLegacyPreviewData } from '../utils/token';
+import { clearToken, getToken, setRefreshToken, setToken, removeLegacyPreviewData } from '../utils/token';
 import type { LoginInput, User } from '../types';
 // 在读取缓存身份之前，移除旧版体验登录和历史数据。
 try { removeLegacyPreviewData(localStorage); } catch { /* 浏览器不允许访问存储。 */ }
@@ -13,7 +13,9 @@ try { initial = JSON.parse(localStorage.getItem(key) || 'null'); } catch { /* �
 export const auth = reactive({ user: initial, validated: false });
 export async function login(input: LoginInput) {
   const result = await api.login(input);
-  setToken(result.access_token); auth.user = result.user; auth.validated = true;
+  setToken(result.access_token);
+  if (result.refresh_token) setRefreshToken(result.refresh_token);
+  auth.user = result.user; auth.validated = true;
   localStorage.setItem(key, JSON.stringify(result.user));
   return result.user;
 }
