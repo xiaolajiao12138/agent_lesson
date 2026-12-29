@@ -20,7 +20,7 @@
 """
 
 from datetime import datetime, timezone
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
@@ -368,3 +368,20 @@ class Search_ticket_summaryArgs(BaseModel):
         ),
         examples=[None, "pending_review"],
     )
+
+
+class AgentGraphState(TypedDict, total=False):
+    """流式问答 LangGraph 状态图（`model ↔ tools`）在节点与条件边之间流转的状态字典。
+
+    - `rounds`: 当前已执行的模型推理轮数（上限为 `MAX_AGENT_TURNS`）。
+    - `tool_calls`: 当前轮次模型请求调用的工具列表；为空表示无需再调工具。
+    - `answering_tickets`: 本轮是否刚获取过工单数据（为 `True` 时下一轮切换为 JSON Mode 收敛回答）。
+    - `result`: 经 `StreamAnswerParser` 校验通过的终态结构化回答。
+    - `disconnected`: 客户端是否已断开 SSE 连接（为 `True` 时条件边立即提前终止图循环）。
+    """
+
+    rounds: int
+    tool_calls: list[dict]
+    answering_tickets: bool
+    result: AgentResult
+    disconnected: bool

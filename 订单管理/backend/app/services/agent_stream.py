@@ -13,8 +13,10 @@
 
 【类似的方法 / 替代方案】
 1. Agent 编排方式：
-   - 方案 A（当前采用）：基于 OpenAI 异步 SDK 手写 `for _ in range(MAX_AGENT_TURNS)` 显式工具循环。
-   - 方案 B（编排框架）：使用 LangGraph（状态图）、LangChain `AgentExecutor`、OpenAI Agents SDK 或 AutoGen。
+   - 方案 A（当前采用）：使用 LangGraph `StateGraph` 编排 `START -> model ↔ tools -> END` 条件边循环，
+     通过 `StreamWriter` 实时桥接自定义 SSE 帧与背压同步。
+   - 方案 B（纯手写循环）：不引入状态图，直接在异步生成器中用 `for` 循环串联模型流与工具执行。
+   - 方案 C（高层封装框架）：使用 LangChain `AgentExecutor`、OpenAI Agents SDK 或 AutoGen。
 2. 服务端推送协议：
    - 方案 A（当前采用）：SSE（Server-Sent Events，`text/event-stream`）单向 HTTP 流式响应。
    - 方案 B（WebSocket）：全双工长连接，适合高频双向交互（如实时语音打断、协同编辑），但部署与重连复杂度更高。
@@ -41,16 +43,21 @@
 import json
 import logging
 import re
+from asyncio import Event
 from collections.abc import AsyncIterator
+from contextlib import aclosing
+from typing import Literal
 
 from anyio import CancelScope
 from fastapi import Request
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import StreamWriter
 from openai import OpenAIError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from ..models.user import User
-from ..schemas.agent import AgentInput, AgentResult
+from ..schemas.agent import AgentGraphState, AgentInput, AgentResult
 from .agent import (
     MAX_AGENT_TURNS,
     ORDER_TOOL,
@@ -176,6 +183,49 @@ def is_order_ticket(message: str, messages: list[dict]):
     return None
 
 
+def route_after_model(state: AgentGraphState) -> Literal["tools", "__end__"]:
+    """模型节点执行后的条件边路由：决定进入工具节点还是直接结束状态图。
+
+    - 若客户端已断线（`disconnected=True`）或本轮未请求调用工具（`tool_calls` 为空），路由至 `END`；
+    - 若已完成第 `MAX_AGENT_TURNS` 轮模型推理仍继续请求调工具，直接路由至 `END` 交由外层触发超轮数熔断，
+      避免额外执行一次无意义的工具查询；
+    - 其余情况路由至 `"tools"` 节点执行工具。
+    """
+    if state.get("disconnected"):
+        return END
+    if not state.get("tool_calls"):
+        return END
+    if state.get("rounds", 0) >= MAX_AGENT_TURNS:
+        return END
+    return "tools"
+
+
+def route_after_tools(state: AgentGraphState) -> Literal["model", "__end__"]:
+    """工具节点执行后的条件边路由：客户端断线则提前结束，否则回到模型节点继续下一轮推理。"""
+    if state.get("disconnected"):
+        return END
+    return "model"
+
+
+def build_agent_graph(model_node, tool_node):
+    """构建并编译 `START -> model ↔ tools -> END` 的多轮 ReAct 状态图。"""
+    builder = StateGraph(AgentGraphState)
+    builder.add_node("model", model_node)
+    builder.add_node("tools", tool_node)
+    builder.add_edge(START, "model")
+    builder.add_conditional_edges(
+        "model",
+        route_after_model,
+        {"tools": "tools", END: END},
+    )
+    builder.add_conditional_edges(
+        "tools",
+        route_after_tools,
+        {"model": "model", END: END},
+    )
+    return builder.compile()
+
+
 async def stream_agent_answer(
     payload: AgentInput,
     request: Request,
@@ -201,7 +251,7 @@ async def stream_agent_answer(
     1. 准备消息列表 `messages` 与安全白名单 `visible_ids`；
     2. 追加本轮格式重申 `STREAM_FORMAT_RULE` 并下发 `conversation` 事件；
     3. 检查确定性“转人工”快捷口令，命中则直接短路完成；
-    4. 进入 `for _ in range(MAX_AGENT_TURNS)` Agent 循环：
+    4. 进入 Agent 循环：
        a) 异步流式请求大模型（按 `answering_tickets` 动态互斥切换 `tools` 与 `response_format`）；
        b) 消费 chunk：检测断连、按 `part.index` 聚合 `tool_calls`、无工具调用时喂给 `StreamAnswerParser` 并推送 `delta`；
        c) 若本轮存在工具调用：校验完整度 -> 写 `assistant(tool_calls)` -> 逐个在线程池执行只读工具 -> 写 `tool` 结果 -> `continue` 下一轮；
@@ -223,16 +273,13 @@ async def stream_agent_answer(
     # visible_ids：本会话中经后端工具核实过的真实订单 ID 白名单（包含历史轮次 + 本轮新查结果）。
     # 用于拦截模型幻觉或提示词注入编造的 order_id；不校验会导致前端转人工关联到不存在或他人的订单。
     visible_ids: set[str] = _history_visible_order_ids(messages)
-    last_orders = None
-    # answering_tickets：标记本轮是否刚成功执行过 approve_tickets 工具拿到了工单数据。
-    # 一旦为 True，下一轮请求模型时将关闭 `tools` 并切换为 `response_format={"type": "json_object"}`，
-    # 一方面避免模型重复调工具，另一方面强制模型按合法 JSON 输出总结。
-    answering_tickets = False
     ticket_query = _is_ticket_query(payload.message, messages)
     # partial_text：持续记录已经推给前端的增量正文文本。
     # 如果生成中途用户断连或上游报错，finally 块会把 partial_text 写入数据库，
     # 避免用户明明在屏幕上看到了半段回答、刷新页面后却凭空消失。
     partial_text = ""
+    # 记录最近一轮模型的原始流式输出，供输出格式/越权校验失败时落日志排查。
+    last_raw_output = ""
     try:
         # ---------------------------------------------------------------------
         # 步骤 2：每轮动态注入格式重申指令，并第一时间下发会话元信息
@@ -274,15 +321,14 @@ async def stream_agent_answer(
             yield sse("done", result.model_dump())
             return
 
-        # ---------------------------------------------------------------------
-        # 步骤 4：Agent 核心主循环（Function Calling / ReAct Loop，带最大步数保护）
-        # ---------------------------------------------------------------------
-        # 每一轮循环代表一次完整的大模型推理调用：
-        # - 若模型返回 tool_calls -> 执行工具 -> 把 Observation 写回 messages -> 进入下一轮；
-        # - 若模型返回正文内容 -> 解析校验 -> 落库并推送 done -> 结束循环。
-        # 通过 `range(MAX_AGENT_TURNS)` 强制限制最大步数，杜绝模型死循环调工具导致请求挂死与 Token 爆炸。
-        for _ in range(MAX_AGENT_TURNS):
-            yield sse("status", {"message": "正在处理你的问题"})
+        delta_consumed = Event()
+
+        async def model_node(state: AgentGraphState, writer: StreamWriter) -> AgentGraphState:
+            """LangGraph 模型推理节点：发起流式请求、增量推送 `delta` 并聚合工具调用或终态答案。"""
+            nonlocal partial_text, last_raw_output
+            rounds = state.get("rounds", 0) + 1
+            answering_tickets = state.get("answering_tickets", False)
+            writer(sse("status", {"message": "正在处理你得问题"}))
             stream = await request.app.state.llm_client.chat.completions.create(
                 model=request.app.state.settings.openai_model,
                 messages=messages,
@@ -306,62 +352,73 @@ async def stream_agent_answer(
             # 为本轮推理创建独立的增量 JSON 解析器，负责实时剥离 JSON 外壳、仅吐出 `message` 文本并做白名单校验。
             answer = StreamAnswerParser(visible_ids, answering_tickets or ticket_query)
             finish_reason = None
-            async with stream:
-                async for chunk in stream:
-                    # 主动检测客户端是否已断开 HTTP 连接（例如用户点击“停止生成”、刷新或关闭标签页）：
-                    # 及时 return 退出 `async with stream` 关闭上游流，既停止浪费 Token，又触发 finally 释放会话锁。
-                    if await request.is_disconnected():
-                        return
-                    # 部分厂商在流末尾会发送只含 usage 统计、choices 为空的心跳/统计帧，需跳过。
-                    if not chunk.choices:
-                        continue
-                    finish_reason = chunk.choices[0].finish_reason or finish_reason
-                    delta = chunk.choices[0].delta
-                    # 分支 A：收集并拼接本 chunk 中的工具调用分片。
-                    for part in delta.tool_calls or []:
-                        call = calls.setdefault(
-                            part.index,
-                            {
-                                "id": "",
-                                "type": "function",
-                                "function": {"name": "", "arguments": ""},
-                            },
-                        )
-                        if part.id:
-                            call["id"] = part.id
-                        if part.function:
-                            call["function"]["name"] += part.function.name or ""
-                            call["function"]["arguments"] += part.function.arguments or ""
-                    # 分支 B：仅在当前尚未出现工具调用时，把模型增量内容送入 JSON 状态机提取正文并推给前端。
-                    # 这样既防止工具调用参数泄露到聊天正文，也避免模型吐出的 `{"route":...}` 原始 JSON 暴露给用户。
-                    if delta.content and not calls:
-                        fragment = answer.feed(delta.content)
-                        partial_text = answer.text
-                        if fragment:
-                            yield sse("delta", {"content": fragment})
+            try:
+                async with stream:
+                    async for chunk in stream:
+                        # 主动检测客户端是否已断开 HTTP 连接（例如用户点击“停止生成”、刷新或关闭标签页）：
+                        # 及时 return 退出 `async with stream` 关闭上游流，既停止浪费 Token，又触发 finally 释放会话锁。
+                        if await request.is_disconnected():
+                            return {"rounds": rounds, "disconnected": True}
+                        # 部分厂商在流末尾会发送只含 usage 统计、choices 为空的心跳/统计帧，需跳过。
+                        if not chunk.choices:
+                            continue
+                        finish_reason = chunk.choices[0].finish_reason or finish_reason
+                        delta = chunk.choices[0].delta
+                        # 分支 A：收集并拼接本 chunk 中的工具调用分片。
+                        for part in delta.tool_calls or []:
+                            call = calls.setdefault(
+                                part.index,
+                                {
+                                    "id": "",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if part.id:
+                                call["id"] = part.id
+                            if part.function:
+                                call["function"]["name"] += part.function.name or ""
+                                call["function"]["arguments"] += part.function.arguments or ""
+                        # 分支 B：仅在当前尚未出现工具调用时，把模型增量内容送入 JSON 状态机提取正文并推给前端。
+                        # 这样既防止工具调用参数泄露到聊天正文，也避免模型吐出的 `{"route":...}` 原始 JSON 暴露给用户。
+                        if delta.content and not calls:
+                            fragment = answer.feed(delta.content)
+                            partial_text = answer.text
+                            if fragment:
+                                delta_consumed.clear()
+                                writer(sse("delta", {"content": fragment}))
+                                # 等 SSE 消费当前正文，再读取下一段模型输出。
+                                await delta_consumed.wait()
+                if calls:
+                    if finish_reason not in {"tool_calls", "stop"}:
+                        raise ValueError("工具参数未完整返回")
+                    if answer.has_answer:
+                        raise ValueError("模型同时输出了答案与工具调用")
+                    return {
+                        "rounds": rounds,
+                        "tool_calls": [calls[index] for index in sorted(calls)],
+                    }
+                return {"rounds": rounds, "tool_calls": [], "result": answer.finish(finish_reason)}
+            finally:
+                last_raw_output = answer.raw_output
 
-            # -----------------------------------------------------------------
-            # 步骤 4.1：若本轮模型发起了工具调用 -> 校验、执行并把结果回填上下文
-            # -----------------------------------------------------------------
-            if calls:
-                # 完整性守卫 1：如果流因达到 max_tokens（length）或风控中止而结束，
-                # 拼接出的 `arguments` 很可能是残缺 JSON，直接抛 ValueError 拒绝执行。
-                if finish_reason not in {"tool_calls", "stop"}:
-                    raise ValueError("工具参数未完整返回")
-                # 完整性守卫 2：禁止单轮既向前端推送了正文又发起工具调用，
-                # 否则前面已显示在屏幕上的半截文字会与下一轮工具重答内容拼在一起形成错乱输出。
-                if answer.has_answer:
-                    raise ValueError("模型同时输出了答案与工具调用")
-                # 按 index 升序整理完整的 tool_calls 列表，遵循 OpenAI 消息协议先追加 assistant(tool_calls) 消息。
-                tool_calls = [calls[index] for index in sorted(calls)]
-                messages.append({"role": "assistant", "tool_calls": tool_calls})
-                if turn is not None:
-                    await run_in_threadpool(append_message, session, turn, messages[-1])
-                # 依次执行每个工具，将业务查询结果作为 `role="tool"` 观察消息（Observation）写回对话历史。
-                for call in tool_calls:
-                    tool_name = call["function"]["name"]
-                    # 在耗时工具执行前先推送细粒度状态提示，提升流式交互体验。
-                    yield sse(
+        async def tool_node(state: AgentGraphState, writer: StreamWriter) -> AgentGraphState:
+            """LangGraph 工具执行节点：落库工具调用消息、在线程池执行只读业务工具并回写观察结果。"""
+            if await request.is_disconnected():
+                return {"disconnected": True}
+            tool_calls = state.get("tool_calls", [])
+            answering_tickets = state.get("answering_tickets", False)
+            messages.append({"role": "assistant", "tool_calls": tool_calls})
+            if turn is not None:
+                await run_in_threadpool(append_message, session, turn, messages[-1])
+            # 依次执行每个工具，将业务查询结果作为 `role="tool"` 观察消息（Observation）写回对话历史。
+            for call in tool_calls:
+                if await request.is_disconnected():
+                    return {"disconnected": True}
+                tool_name = call["function"]["name"]
+                # 在耗时工具执行前先通过 StreamWriter 推送细粒度状态提示，提升流式交互体验。
+                writer(
+                    sse(
                         "status",
                         {
                             "message": {
@@ -373,48 +430,72 @@ async def stream_agent_answer(
                             }.get(tool_name, "正在查询")
                         },
                     )
-                    # 工具内部会执行同步 SQLAlchemy 查询/知识库检索，必须放进线程池防止阻塞事件循环。
-                    observation, ids = await run_in_threadpool(
-                        execute_order_tool,
-                        call["function"]["name"],
-                        call["function"]["arguments"],
-                        session,
-                        current_user,
-                        request.app.state.settings,
-                    )
-                    # 将工具返回的可信 ID 集合并入本会话白名单（知识库工具返回空集合，不会污染订单白名单）。
-                    visible_ids.update(ids)
-                    tool_result = json.loads(observation)
-                    if tool_name == "approve_tickets" and "tickets" in tool_result:
-                        answering_tickets = True
-                    if tool_name == "search_ticket_summaryArgs" and "total_count" in tool_result:
-                        answering_tickets = True
-                    if "orders" in tool_result:
-                        last_orders = tool_result
-                    # 按 OpenAI Tool Calling 规范，每条 tool 消息必须携带对应的 `tool_call_id` 以便模型对齐结果。
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call["id"],
-                            "content": observation,
-                        }
-                    )
-                    if turn is not None:
-                        await run_in_threadpool(append_message, session, turn, messages[-1])
-                # 带着最新工具观察结果进入下一轮循环，由模型基于真实数据继续推理或生成最终答案。
-                continue
+                )
+                # 工具内部会执行同步 SQLAlchemy 查询/知识库检索，必须放进线程池防止阻塞事件循环。
+                observation, ids = await run_in_threadpool(
+                    execute_order_tool,
+                    tool_name,
+                    call["function"]["arguments"],
+                    session,
+                    current_user,
+                    request.app.state.settings,
+                )
+                # 将工具返回的可信 ID 集合并入本会话白名单（知识库工具返回空集合，不会污染订单白名单）。
+                visible_ids.update(ids)
+                tool_result = json.loads(observation)
+                if tool_name == "approve_tickets" and "tickets" in tool_result:
+                    answering_tickets = True
+                if tool_name == "search_ticket_summaryArgs" and "total_count" in tool_result:
+                    answering_tickets = True
+                # 按 OpenAI Tool Calling 规范，每条 tool 消息必须携带对应的 `tool_call_id` 以便模型对齐结果。
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": observation,
+                    }
+                )
+                if turn is not None:
+                    await run_in_threadpool(append_message, session, turn, messages[-1])
+            return {
+                "tool_calls": [],
+                "answering_tickets": answering_tickets,
+            }
 
-            # -----------------------------------------------------------------
-            # 步骤 4.2：本轮无工具调用 -> 终态校验、会话落库并推送 `done` 事件
-            # -----------------------------------------------------------------
-            result = answer.finish(finish_reason)
-            if turn is not None:
-                result = await run_in_threadpool(complete_turn, session, turn, result)
-            yield sse("done", result.model_dump())
+        # ---------------------------------------------------------------------
+        # 步骤 4：通过编译后的 LangGraph 状态图驱动 `model ↔ tools` 多轮循环
+        # ---------------------------------------------------------------------
+        # 由条件边 `route_after_model` / `route_after_tools` 控制工具分支跳转、断线早退与最大轮数上限，
+        # 外层只需单次 `astream` 转发自定义 SSE 帧并收集最终状态。
+        agent_graph = build_agent_graph(model_node, tool_node)
+        final_state: AgentGraphState = {}
+        async with aclosing(
+            agent_graph.astream(
+                {"rounds": 0, "answering_tickets": False},
+                config={"recursion_limit": MAX_AGENT_TURNS * 2 + 2},
+                stream_mode=["custom", "values"],
+            )
+        ) as graph_stream:
+            async for mode, data in graph_stream:
+                if mode == "custom":
+                    yield data
+                    if data.startswith("event: delta\n"):
+                        delta_consumed.set()
+                else:
+                    final_state = data
+
+        if final_state.get("disconnected"):
             return
 
-        # 兜底熔断：跑满 MAX_AGENT_TURNS 轮仍未收敛出最终回答（例如模型一直重复调工具），主动报错终止。
-        raise ValueError("问答模型未在限定轮次内完成回答")
+        if "result" not in final_state:
+            # 兜底熔断：跑满 MAX_AGENT_TURNS 轮仍未收敛出最终回答（例如模型一直重复调工具），主动报错终止。
+            raise ValueError("问答模型未在限定轮次内完成回答")
+
+        result = final_state["result"]
+        if turn is not None:
+            result = await run_in_threadpool(complete_turn, session, turn, result)
+        yield sse("done", result.model_dump())
+        return
 
     # -------------------------------------------------------------------------
     # 步骤 5：分层异常捕获与 SSE 优雅降级
@@ -443,10 +524,8 @@ async def stream_agent_answer(
                 logger.exception("模型不可用时的本地降级查询失败")
         yield sse("error", {"code": 502, "message": "问答模型暂时不可用，请重试"})
     except ValueError:
-        # 记录模型原始输出 `answer.raw_output`，这是排查提示词跑偏、JSON 格式损坏或订单越权拦截的关键现场证据。
-        logger.exception(
-            "流式问答输出校验失败，模型原始输出=%r", locals().get("answer") and answer.raw_output
-        )
+        # 记录最近一轮模型原始输出，这是排查提示词跑偏、JSON 格式损坏或订单越权拦截的关键现场证据。
+        logger.exception("流式问答输出校验失败，模型原始输出=%r", last_raw_output or None)
         yield sse("error", {"code": 502, "message": "未能获得完整有效的回答，请重试"})
     except Exception:
         logger.exception("流式问答处理失败")

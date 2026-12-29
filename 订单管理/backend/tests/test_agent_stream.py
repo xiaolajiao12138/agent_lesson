@@ -30,15 +30,19 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from langgraph.graph import END
 from openai import OpenAIError
 from sqlalchemy import select
 
 from app.core.config import Settings
 from app.main import create_app
+from app.models.conversation import Conversation, ConversationMessage
 from app.models.order import Order
 from app.models.user import User
-from app.schemas.agent import AgentInput
+from app.schemas.agent import AgentGraphState, AgentInput, AgentResult
+from app.services.agent import MAX_AGENT_TURNS, STREAM_SYSTEM_PROMPT
 from app.services.agent_stream import stream_agent_answer
+from app.services.conversations import begin_turn
 
 
 def chunk(content=None, tool_calls=None, finish_reason=None):
@@ -562,3 +566,137 @@ def test_generator_yields_before_model_finishes_and_closes_on_cancel():
         assert stream.closed
 
     asyncio.run(scenario())
+
+
+def test_build_agent_graph_wires_model_and_tools_conditional_loop():
+    """验证 LangGraph 状态图编译拓扑与 `model ↔ tools` 条件边路由闭环。
+
+    - **作用是什么**：
+      1. 校验 `route_after_model` 与 `route_after_tools` 在有工具调用、无工具调用、达到最大轮数、
+         客户端断线四种状态下的路由目标；
+      2. 校验 `build_agent_graph` 编译出的状态图包含 `"model"` 与 `"tools"` 两个业务节点，
+         并能真实驱动“首轮调工具 -> 执行工具节点 -> 二轮产出最终结果 -> END”的完整闭环。
+    """
+    from app.services.agent_stream import build_agent_graph, route_after_model, route_after_tools
+
+    assert route_after_model({"rounds": 1, "tool_calls": [{"id": "call_1"}]}) == "tools"
+    assert route_after_model({"rounds": MAX_AGENT_TURNS, "tool_calls": [{"id": "call_4"}]}) == END
+    assert route_after_model({"rounds": 1, "tool_calls": []}) == END
+    assert (
+        route_after_model({"rounds": 1, "disconnected": True, "tool_calls": [{"id": "call_1"}]})
+        == END
+    )
+    assert route_after_tools({"answering_tickets": False}) == "model"
+    assert route_after_tools({"disconnected": True}) == END
+
+    trace: list[str] = []
+
+    async def fake_model_node(state: AgentGraphState) -> AgentGraphState:
+        rounds = state.get("rounds", 0) + 1
+        trace.append(f"model:{rounds}")
+        if rounds == 1:
+            return {"rounds": rounds, "tool_calls": [{"id": "call_1"}]}
+        return {
+            "rounds": rounds,
+            "tool_calls": [],
+            "result": AgentResult(route="answer", order_id=None, message="完成"),
+        }
+
+    async def fake_tool_node(_state: AgentGraphState) -> AgentGraphState:
+        trace.append("tools")
+        return {"tool_calls": [], "answering_tickets": True}
+
+    compiled = build_agent_graph(fake_model_node, fake_tool_node)
+    assert {"model", "tools"}.issubset(compiled.nodes.keys())
+
+    final_state = asyncio.run(compiled.ainvoke({"rounds": 0, "answering_tickets": False}))
+    assert trace == ["model:1", "tools", "model:2"]
+    assert final_state["answering_tickets"] is True
+    assert final_state["result"].message == "完成"
+
+
+def test_exceeding_max_agent_turns_stops_with_error_without_extra_tool_run(tmp_path, monkeypatch):
+    """验证模型连续 `MAX_AGENT_TURNS` 轮都请求调工具时触发轮数上限熔断，不额外执行末轮工具。
+
+    - **作用是什么**：
+      为 `FakeLLM` 预置恰好 `MAX_AGENT_TURNS` 轮工具调用流：当第 `MAX_AGENT_TURNS` 轮模型仍未收敛出答案时，
+      条件边应直接路由至 `END`（不再白跑第 `MAX_AGENT_TURNS` 次数据库工具查询，也不发起第 `MAX_AGENT_TURNS + 1` 次模型请求），
+      最终推送 502 `error` 事件并将会话标记为 `interrupted` 同时释放会话锁。
+    """
+    streams = [
+        FakeStream(
+            chunk(tool_calls=[tool_part('{"order_ref":"NO-001"}', "lookup_orders", f"call_{idx}")])
+        )
+        for idx in range(MAX_AGENT_TURNS)
+    ]
+    llm = FakeLLM(*streams)
+    with client_for(tmp_path, monkeypatch, llm) as client:
+        seed(client)
+        received = events(request_stream(client))
+        assert len(llm.requests) == MAX_AGENT_TURNS
+        tool_statuses = [
+            data["message"]
+            for name, data in received
+            if name == "status" and data.get("message") == "正在查询订单"
+        ]
+        assert len(tool_statuses) == MAX_AGENT_TURNS - 1
+        assert received[-1] == ("error", {"code": 502, "message": "未能获得完整有效的回答，请重试"})
+        assert not any(name == "done" for name, _ in received)
+        cid = next(data["id"] for name, data in received if name == "conversation")
+        detail = client.get(
+            f"/api/agent/conversations/{cid}",
+            headers={"Authorization": "Bearer token"},
+        ).json()["data"]
+        assert detail["messages"][-1]["status"] == "interrupted"
+
+
+def test_disconnect_during_tool_stage_stops_before_next_model_turn(tmp_path, monkeypatch):
+    """验证首轮模型返回 `tool_calls` 后客户端在工具执行前断线时，立即终止图循环且不发起二轮模型请求。"""
+    first_stream = FakeStream(
+        chunk(tool_calls=[tool_part('{"order_ref":"NO-001"}', "lookup_orders", "call_1")])
+    )
+    llm = FakeLLM(first_stream)
+    disconnected = False
+
+    async def is_disconnected():
+        nonlocal disconnected
+        # 首轮模型读取期间保持连接；一旦首轮流关闭进入工具节点，模拟客户端已断开连接
+        if first_stream.closed:
+            disconnected = True
+        return disconnected
+
+    with client_for(tmp_path, monkeypatch, llm) as client:
+        seed(client)
+        with client.app.state.sessions() as session:
+            user = session.scalars(select(User).where(User.username == "customer")).one()
+            payload = AgentInput(message="查询订单")
+            turn = begin_turn(session, user, payload, STREAM_SYSTEM_PROMPT)
+            request = SimpleNamespace(
+                app=SimpleNamespace(
+                    state=SimpleNamespace(
+                        llm_client=llm,
+                        settings=client.app.state.settings,
+                    )
+                ),
+                is_disconnected=is_disconnected,
+            )
+
+            async def consume_all():
+                return [
+                    frame
+                    async for frame in stream_agent_answer(payload, request, session, user, turn)
+                ]
+
+            frames = asyncio.run(consume_all())
+            assert len(llm.requests) == 1
+            assert all("正在查询订单" not in frame for frame in frames)
+            assert all(
+                "event: done" not in frame and "event: error" not in frame for frame in frames
+            )
+            row = session.scalars(
+                select(ConversationMessage)
+                .where(ConversationMessage.conversation_id == turn.conversation_id)
+                .order_by(ConversationMessage.id.desc())
+            ).first()
+            assert row.status == "interrupted"
+            assert session.get(Conversation, turn.conversation_id).active_request_id is None
