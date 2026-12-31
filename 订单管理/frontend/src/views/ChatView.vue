@@ -8,6 +8,7 @@ import { useChatStore } from "../stores/chat";
 import { notify, showError } from "../stores/notice";
 import type { ChatViewMessage as Message, OrderListRow } from "../types";
 import Icon from "../components/Icon.vue";
+import MemoryDrawer from "../components/MemoryDrawer.vue";
 import Modal from "../components/Modal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import { dateTime } from "../utils/format";
@@ -18,6 +19,11 @@ const scroller = ref<HTMLElement | null>(null);
 const composerInput = ref<{ focus?: () => void } | null>(null);
 const orders = ref<OrderListRow[]>([]),
   showTransfer = ref(false),
+  showMemory = ref(false),
+  memorySyncTick = ref(0),
+  activeRunRequestId = ref(""),
+  pausingRequest = ref(false),
+  stoppingRequest = ref(false),
   transferring = ref(false),
   refreshing = ref("");
 const transferQuestion = ref(""),
@@ -36,6 +42,8 @@ let draftPollTimer: ReturnType<typeof setTimeout> | null = null;
 const pendingDraft = computed(() => chat.pendingDraft ?? null);
 const draftStatus = computed(() => chat.draftStatus ?? null);
 const canCancelDraft = computed(() => Boolean(chat.canCancel));
+const pausedTurn = computed(() => chat.pausedTurn ?? null);
+const hasPausedLock = computed(() => pausedTurn.value !== null);
 const draftQuestion = computed({
   get: () => chat.draftQuestion ?? "",
   set: (val: string) => { chat.draftQuestion = val; },
@@ -55,7 +63,9 @@ async function focusComposer() {
       busy.value ||
       restoring.value ||
       draftStatus.value !== null ||
-      showTransfer.value
+      hasPausedLock.value ||
+      showTransfer.value ||
+      showMemory.value
     ) {
       return;
     }
@@ -97,6 +107,7 @@ onDeactivated(() => {
     cachedScrollHeight = scroller.value.scrollHeight;
   }
   showTransfer.value = false;
+  showMemory.value = false;
 });
 onActivated(async () => {
   pageVisible = true;
@@ -166,10 +177,18 @@ onMounted(async () => {
 });
 async function send(value?: string) {
   const question = (value || input.value).trim();
-  if (!question || busy.value || restoring.value || draftStatus.value !== null) return;
+  if (
+    !question ||
+    busy.value ||
+    restoring.value ||
+    draftStatus.value !== null ||
+    hasPausedLock.value
+  ) {
+    return;
+  }
   const generation = conversationGeneration;
   const history = messages.value
-    .filter((item) => !item.error && !item.streaming)
+    .filter((item) => !item.error && !item.streaming && !item.paused && !item.stopped)
     .slice(-10)
     .map((item) => ({ role: item.role, content: item.content }));
   messages.value.push({
@@ -179,6 +198,9 @@ async function send(value?: string) {
   });
   input.value = "";
   busy.value = true;
+  pausingRequest.value = false;
+  stoppingRequest.value = false;
+  activeRunRequestId.value = "";
   scrollBottom();
   const controller = new AbortController();
   answerController = controller;
@@ -197,9 +219,20 @@ async function send(value?: string) {
       { message: question, history, conversation_id: conversationId.value },
       (event) => {
         if (!isActive(generation)) return;
-        if (event.type === "conversation") chat.rememberConversation(event.id, event.title);
-        else if (event.type === "delta") answerCard.content += event.content;
-        else answerCard.progress = event.message;
+        if (event.type === "conversation") {
+          chat.rememberConversation(event.id, event.title);
+          if (event.request_id) {
+            activeRunRequestId.value = event.request_id;
+            answerCard.request_id = event.request_id;
+          }
+        } else if (event.type === "reset_delta") {
+          answerCard.content = "";
+          answerCard.progress = event.message;
+        } else if (event.type === "delta") {
+          answerCard.content += event.content;
+        } else {
+          answerCard.progress = event.message;
+        }
         scrollBottom();
       },
       controller.signal,
@@ -210,21 +243,68 @@ async function send(value?: string) {
     }
     if (answer.approval_required) {
       messages.value = messages.value.filter((item) => item.id !== answerId);
+      chat.setPausedTurn?.(null);
       chat.setPendingDraft?.(answer.draft, "PENDING", false);
       scrollBottom();
       return;
     }
+    if (answer.paused) {
+      Object.assign(answerCard, {
+        content: answer.partial_text,
+        request_id: answer.request_id,
+        streaming: false,
+        pausing: false,
+        paused: true,
+        pauseRecoveryRequired: !answer.can_continue,
+        error: false,
+      });
+      chat.setPausedTurn?.({
+        request_id: answer.request_id,
+        pause_version: answer.pause_version,
+        status: answer.status,
+        question: answer.question || question,
+        partial_text: answer.partial_text,
+        can_continue: answer.can_continue,
+        can_stop: answer.can_stop,
+      });
+      scrollBottom();
+      return;
+    }
+    if (answer.stopped) {
+      Object.assign(answerCard, {
+        content: answer.partial_text,
+        streaming: false,
+        pausing: false,
+        paused: false,
+        stopped: true,
+        error: false,
+      });
+      chat.setPausedTurn?.(null);
+      scrollBottom();
+      return;
+    }
+    chat.setPausedTurn?.(null);
     Object.assign(answerCard, {
       content: answer.message,
       route: answer.route,
       order_id: answer.order_id,
       ticket: answer.ticket || undefined,
       streaming: false,
+      pausing: false,
+      paused: false,
     });
+    // 对话中 Agent 可能通过自然语言工具保存、更新或删除了长期记忆，通知抽屉按需同步最新状态
+    ++memorySyncTick.value;
   } catch (error) {
     if (!isActive(generation)) return;
+    if ((pausingRequest.value || stoppingRequest.value) && conversationId.value) {
+      // 客户端在暂停/停止途中若因网络波动未收到 SSE 终态回执，主动向服务端重新核对真实持久化状态
+      await chat.reloadCurrentConversation?.();
+      return;
+    }
     Object.assign(answerCard, {
       streaming: false,
+      pausing: false,
       error: true,
       errorText: error instanceof Error ? error.message : "请求失败，请重试",
     });
@@ -233,11 +313,209 @@ async function send(value?: string) {
     if (answerController === controller) answerController = null;
     if (isActive(generation)) {
       busy.value = false;
+      pausingRequest.value = false;
+      stoppingRequest.value = false;
+      activeRunRequestId.value = "";
       scrollBottom();
       void focusComposer();
     } else if (mounted && generation === conversationGeneration) {
       messages.value = messages.value.filter((item) => item.id !== answerId);
     }
+  }
+}
+
+async function requestPause(targetCard?: Message) {
+  const cid = conversationId.value;
+  const reqId = targetCard?.request_id || activeRunRequestId.value;
+  if (!cid || !reqId || !busy.value || pausingRequest.value || stoppingRequest.value) return;
+  pausingRequest.value = true;
+  const card =
+    targetCard || [...messages.value].reverse().find((m) => m.role === "assistant" && m.streaming);
+  if (card) {
+    card.pausing = true;
+    card.progress = "正在等待安全暂停点…";
+  }
+  try {
+    // 独立控制通道：先向后端发送暂停请求，严禁直接 abort 原 SSE 连接代替暂停
+    const res = await api.pauseAnswer({ conversation_id: cid, request_id: reqId });
+    if (res.status === "paused" && !busy.value) {
+      await chat.reloadCurrentConversation?.();
+    }
+  } catch (error) {
+    pausingRequest.value = false;
+    if (card) card.pausing = false;
+    showError(error);
+    await chat.reloadCurrentConversation?.();
+  }
+}
+
+async function continuePausedAnswer() {
+  const pt = pausedTurn.value;
+  const cid = conversationId.value;
+  if (!pt || !cid || !pt.can_continue || busy.value || restoring.value) return;
+
+  const generation = conversationGeneration;
+  let answerCard = [...messages.value]
+    .reverse()
+    .find((m) => m.role === "assistant" && (m.paused || m.request_id === pt.request_id));
+  if (!answerCard) {
+    messages.value.push({
+      id: `paused-${pt.request_id}`,
+      role: "assistant",
+      content: pt.partial_text || "",
+      question: pt.question,
+      request_id: pt.request_id,
+    });
+    answerCard = messages.value[messages.value.length - 1]!;
+  }
+
+  busy.value = true;
+  pausingRequest.value = false;
+  stoppingRequest.value = false;
+  activeRunRequestId.value = pt.request_id;
+  Object.assign(answerCard, {
+    paused: false,
+    pausing: false,
+    pauseRecoveryRequired: false,
+    streaming: true,
+    progress: "正在继续回答…",
+    error: false,
+  });
+  const controller = new AbortController();
+  answerController = controller;
+
+  try {
+    const outcome = await api.continueStream(
+      {
+        conversation_id: cid,
+        request_id: pt.request_id,
+        pause_version: pt.pause_version,
+      },
+      (event) => {
+        if (!isActive(generation) || conversationId.value !== cid) return;
+        if (event.type === "conversation") {
+          chat.rememberConversation(event.id, event.title);
+          if (event.request_id) {
+            activeRunRequestId.value = event.request_id;
+            answerCard!.request_id = event.request_id;
+          }
+        } else if (event.type === "reset_delta") {
+          // 整体替换未完成模型片段，严禁将前后两次生成半截拼接
+          answerCard!.content = "";
+          answerCard!.progress = event.message;
+        } else if (event.type === "delta") {
+          answerCard!.content += event.content;
+        } else {
+          answerCard!.progress = event.message;
+        }
+        scrollBottom();
+      },
+      controller.signal,
+    );
+    if (!isActive(generation) || conversationId.value !== cid) return;
+    if (outcome.approval_required) {
+      messages.value = messages.value.filter((item) => item.id !== answerCard!.id);
+      chat.setPausedTurn?.(null);
+      chat.setPendingDraft?.(outcome.draft, "PENDING", false);
+      scrollBottom();
+      return;
+    }
+    if (outcome.paused) {
+      Object.assign(answerCard, {
+        content: outcome.partial_text,
+        request_id: outcome.request_id,
+        streaming: false,
+        pausing: false,
+        paused: true,
+        pauseRecoveryRequired: !outcome.can_continue,
+        error: false,
+      });
+      chat.setPausedTurn?.({
+        request_id: outcome.request_id,
+        pause_version: outcome.pause_version,
+        status: outcome.status,
+        question: outcome.question || pt.question,
+        partial_text: outcome.partial_text,
+        can_continue: outcome.can_continue,
+        can_stop: outcome.can_stop,
+      });
+      scrollBottom();
+      return;
+    }
+    if (outcome.stopped) {
+      Object.assign(answerCard, {
+        content: outcome.partial_text,
+        streaming: false,
+        pausing: false,
+        paused: false,
+        stopped: true,
+        error: false,
+      });
+      chat.setPausedTurn?.(null);
+      scrollBottom();
+      return;
+    }
+    chat.setPausedTurn?.(null);
+    Object.assign(answerCard, {
+      content: outcome.message,
+      route: outcome.route,
+      order_id: outcome.order_id,
+      ticket: outcome.ticket || undefined,
+      streaming: false,
+      pausing: false,
+      paused: false,
+      stopped: false,
+    });
+    ++memorySyncTick.value;
+  } catch (error) {
+    if (!isActive(generation) || conversationId.value !== cid) return;
+    showError(error);
+    await chat.reloadCurrentConversation?.();
+  } finally {
+    if (answerController === controller) answerController = null;
+    if (isActive(generation)) {
+      busy.value = false;
+      pausingRequest.value = false;
+      stoppingRequest.value = false;
+      activeRunRequestId.value = "";
+      scrollBottom();
+      void focusComposer();
+    }
+  }
+}
+
+async function stopCurrentOrPausedAnswer(targetCard?: Message) {
+  const cid = conversationId.value;
+  const reqId =
+    targetCard?.request_id || pausedTurn.value?.request_id || activeRunRequestId.value;
+  if (!cid || !reqId || stoppingRequest.value) return;
+  stoppingRequest.value = true;
+  try {
+    const res = await api.stopAnswer({ conversation_id: cid, request_id: reqId });
+    const card =
+      targetCard ||
+      [...messages.value]
+        .reverse()
+        .find((m) => m.role === "assistant" && (m.streaming || m.paused || m.request_id === reqId));
+    if (card) {
+      Object.assign(card, {
+        content: card.content || res.partial_text || "",
+        streaming: false,
+        pausing: false,
+        paused: false,
+        pauseRecoveryRequired: false,
+        stopped: true,
+        error: false,
+      });
+    }
+    chat.setPausedTurn?.(null);
+  } catch (error) {
+    showError(error);
+    await chat.reloadCurrentConversation?.();
+  } finally {
+    stoppingRequest.value = false;
+    pausingRequest.value = false;
+    void focusComposer();
   }
 }
 async function refreshDraftStatus() {
@@ -285,7 +563,7 @@ async function submitDraftDecision(action: "confirm" | "cancel") {
       controller.signal,
     );
     if (!isActive(generation) || conversationId.value !== cid) return;
-    if (!outcome.approval_required) {
+    if (!outcome.approval_required && !outcome.paused && !outcome.stopped) {
       chat.setPendingDraft?.(null, null, false);
       Object.assign(answerCard, {
         content: outcome.message,
@@ -419,9 +697,14 @@ const transferOrderOptions = computed(() => [
       <h1>智能客服<span class="heading-tag">订单与售后</span></h1>
       <p>随时描述你的问题，复杂事项可转交人工处理。</p>
     </div>
-    <NButton @click="resetChat"
-      ><template #icon><Icon name="plus" :size="17" /></template>新对话</NButton
-    >
+    <div class="heading-actions">
+      <NButton data-testid="open-memory-drawer-btn" @click="showMemory = true"
+        ><template #icon><Icon name="spark" :size="17" /></template>我的记忆</NButton
+      >
+      <NButton @click="resetChat"
+        ><template #icon><Icon name="plus" :size="17" /></template>新对话</NButton
+      >
+    </div>
   </div>
   <div class="chat-workspace">
     <section class="chat-panel">
@@ -495,11 +778,19 @@ const transferOrderOptions = computed(() => [
                 ><div class="answer-card-heading">
                   <span><Icon name="spark" :size="16" />订单答复</span
                   ><small>{{
-                    message.streaming
-                      ? message.progress
-                      : message.error
-                        ? "回答未完成"
-                        : "回答完成"
+                    message.pausing
+                      ? "正在等待安全暂停点…"
+                      : message.streaming
+                        ? message.progress
+                        : message.paused
+                          ? message.pauseRecoveryRequired
+                            ? "暂停快照缺失"
+                            : "已暂停"
+                          : message.stopped
+                            ? "已停止"
+                            : message.error
+                              ? "回答未完成"
+                              : "回答完成"
                   }}</small>
                 </div></template
               >
@@ -516,11 +807,76 @@ const transferOrderOptions = computed(() => [
                 >
               </div>
               <div v-else-if="message.streaming" class="answer-placeholder">
-                正在整理回复，请稍候…
+                {{ message.pausing ? "正在等待安全暂停点，请稍候…" : "正在整理回复，请稍候…" }}
               </div>
+              <div v-else-if="message.paused" class="answer-placeholder">
+                本轮回答已暂停，你可以随时点击下方“继续回答”或“停止回答”。
+              </div>
+              <div v-else-if="message.stopped" class="answer-placeholder">
+                已停止本轮回答。
+              </div>
+              <p
+                v-if="message.paused && message.pauseRecoveryRequired"
+                class="stream-error"
+                role="alert"
+              >
+                该暂停任务的恢复快照已缺失或失效，无法继续生成；请点击“停止回答”安全结束后重新提问。
+              </p>
+              <p v-if="message.stopped && message.content" class="stopped-tag">
+                已停止回答（保留停止前已生成内容）
+              </p>
               <p v-if="message.error" class="stream-error" role="alert">
                 {{ message.errorText }}
               </p>
+              <div
+                v-if="
+                  message.streaming &&
+                  conversationId &&
+                  (message.request_id || activeRunRequestId) &&
+                  draftStatus === null
+                "
+                class="run-control-bar"
+              >
+                <NButton
+                  size="tiny"
+                  secondary
+                  data-testid="pause-answer-btn"
+                  :loading="pausingRequest || message.pausing"
+                  :disabled="pausingRequest || Boolean(message.pausing) || stoppingRequest"
+                  @click="requestPause(message)"
+                >{{ pausingRequest || message.pausing ? "正在暂停…" : "暂停" }}</NButton>
+                <NButton
+                  size="tiny"
+                  secondary
+                  type="error"
+                  data-testid="stop-answer-btn"
+                  :loading="stoppingRequest"
+                  :disabled="stoppingRequest"
+                  @click="stopCurrentOrPausedAnswer(message)"
+                >停止回答</NButton>
+              </div>
+              <div
+                v-else-if="message.paused && pausedTurn && !busy && draftStatus === null"
+                class="run-control-bar"
+              >
+                <NButton
+                  v-if="pausedTurn.can_continue && !message.pauseRecoveryRequired"
+                  size="tiny"
+                  type="primary"
+                  data-testid="continue-answer-btn"
+                  :disabled="stoppingRequest"
+                  @click="continuePausedAnswer"
+                >继续回答</NButton>
+                <NButton
+                  size="tiny"
+                  secondary
+                  type="error"
+                  data-testid="stop-answer-btn"
+                  :loading="stoppingRequest"
+                  :disabled="stoppingRequest"
+                  @click="stopCurrentOrPausedAnswer(message)"
+                >停止回答</NButton>
+              </div>
             </NCard>
             <div v-else class="message-bubble">{{ message.content }}</div>
             <NButton
@@ -659,11 +1015,13 @@ const transferOrderOptions = computed(() => [
           :placeholder="
             draftStatus !== null
               ? '请先确认或取消上方的售后申请草稿…'
-              : '输入订单问题，Enter 发送，Shift + Enter 换行…'
+              : hasPausedLock
+                ? '当前回答已暂停，请先点击上方“继续回答”或“停止回答”…'
+                : '输入订单问题，Enter 发送，Shift + Enter 换行…'
           "
           :maxlength="2000"
           :autosize="{ minRows: 2, maxRows: 5 }"
-          :disabled="busy || restoring || draftStatus !== null"
+          :disabled="busy || restoring || draftStatus !== null || hasPausedLock"
           :input-props="{ 'aria-label': '输入你的问题' }"
           @keydown.enter.exact.prevent="send()"
         />
@@ -676,7 +1034,7 @@ const transferOrderOptions = computed(() => [
           ><NButton
             type="primary"
             :loading="busy"
-            :disabled="busy || restoring || draftStatus !== null || !input.trim()"
+            :disabled="busy || restoring || draftStatus !== null || hasPausedLock || !input.trim()"
             attr-type="submit"
             ><template #icon><Icon name="send" :size="16" /></template
             >发送</NButton
@@ -757,9 +1115,19 @@ const transferOrderOptions = computed(() => [
       </div>
     </NForm>
   </Modal>
+  <MemoryDrawer
+    v-if="showMemory"
+    :sync-tick="memorySyncTick"
+    @close="showMemory = false"
+  />
 </template>
 
 <style scoped>
+.heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
 .conversation-picker { padding: 12px 20px 0; }
 .answer-card {
   min-width: min(390px, 100%);
@@ -980,5 +1348,19 @@ const transferOrderOptions = computed(() => [
   color: #4e607b;
   font-size: 0.88rem;
   white-space: pre-wrap;
+}
+.run-control-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #e3ebf7;
+}
+.stopped-tag {
+  margin: 8px 0 0;
+  color: #7c899f;
+  font-size: 0.76rem;
 }
 </style>

@@ -21,30 +21,39 @@
      在纯 SQLite 单机/轻量场景下，用一条原子条件 `UPDATE` 即可实现防连点冲突（409）且自带防崩溃死锁自愈能力。
 """
 
+import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from ..models.conversation import Conversation, ConversationMessage, ConversationTicketDraft
+from ..models.memory import ConversationPausedTurn
 from ..models.ticket import Ticket
 from ..models.user import User
 from ..schemas.agent import (
+    AgentContinueInput,
+    AgentControlResult,
     AgentInput,
+    AgentPauseControlInput,
     AgentResult,
     AgentResumeInput,
+    PausedTurnView,
     PendingTicketDraft,
     agentticketsInput,
     agentticketsResult,
 )
 from .agent import find_owned_order
+from .agent_trace import report_control_diagnostic
+from .run_control import get_owned_run_controller
 from .tickets import create_ticket
 
 logger = logging.getLogger(__name__)
@@ -70,6 +79,10 @@ class ChatTurn:
     action: Literal["confirm", "cancel"] | None = None
     question: str | None = None
     missing_checkpoint_cancel: bool = False
+    history_records: list[ConversationMessage] = field(default_factory=list)
+    pause_version: int = 1
+    is_continuing: bool = False
+    prior_partial_text: str = ""
 
     def __post_init__(self) -> None:
         if not self.lock_id:
@@ -339,6 +352,17 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
         if unfinished_draft is not None:
             raise HTTPException(409, "当前对话有未完成的售后申请，请先确认或取消后再继续提问")
 
+        unfinished_pause = session.scalars(
+            select(ConversationPausedTurn).where(
+                ConversationPausedTurn.conversation_id == row.id,
+                ConversationPausedTurn.status.in_(("PAUSING", "PAUSED", "CONTINUING")),
+            )
+        ).first()
+        if unfinished_pause is not None:
+            raise HTTPException(
+                409, "当前对话有已暂停的回答，请先点击继续回答或停止回答后再发送新问题"
+            )
+
         stale_before = now - STALE_LEASE
         acquired = session.execute(
             update(Conversation)
@@ -367,12 +391,14 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
             )
             .values(status="interrupted")
         )
-        previous = [
-            _to_model_message(item)
+        complete_rows = [
+            item
             for item in saved_messages(session, row.id)
             if item.status == "complete" and item.role != "system"
         ]
+        previous = [_to_model_message(item) for item in complete_rows]
     else:
+        complete_rows = []
         row = Conversation(
             id=uuid4().hex,
             user_id=user.id,
@@ -397,6 +423,8 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
             {"role": "user", "content": payload.message},
         ],
         lock_id=request_id,
+        question=payload.message,
+        history_records=complete_rows,
     )
     if not payload.conversation_id:
         for raw in turn.messages[:-1]:
@@ -473,6 +501,17 @@ def pause_turn(session: Session, user: User, turn: ChatTurn, draft: dict) -> dic
                 updated_at=now,
             )
         )
+    # 若该轮此前曾暂停并点击“继续回答”后走到了售后草稿确认阶段，结束普通回答暂停记录，交由售后草稿状态机接管
+    session.execute(
+        update(ConversationPausedTurn)
+        .where(
+            ConversationPausedTurn.conversation_id == turn.conversation_id,
+            ConversationPausedTurn.request_id == turn.request_id,
+            ConversationPausedTurn.status.in_(("PAUSING", "PAUSED", "CONTINUING")),
+        )
+        .values(status="COMPLETED", updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
     session.commit()
     turn.finished = True
     return public_draft_dict(draft)
@@ -670,6 +709,16 @@ def complete_turn(
         result,
         tool_messages=tool_messages,
     )
+    session.execute(
+        update(ConversationPausedTurn)
+        .where(
+            ConversationPausedTurn.conversation_id == turn.conversation_id,
+            ConversationPausedTurn.request_id == turn.request_id,
+            ConversationPausedTurn.status.in_(("PAUSING", "PAUSED", "CONTINUING")),
+        )
+        .values(status="COMPLETED", updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
     session.commit()
     turn.finished = True
     return result.model_copy(
@@ -723,8 +772,591 @@ def fail_turn(
             created_at=now,
         )
     )
+    # 若在尚未完成安全暂停持久化前客户端网络意外断开或异常失败，不能把悬空的 PAUSING 误留为已确认暂停
+    session.execute(
+        update(ConversationPausedTurn)
+        .where(
+            ConversationPausedTurn.conversation_id == turn.conversation_id,
+            ConversationPausedTurn.request_id == turn.request_id,
+            ConversationPausedTurn.status.in_(("PAUSING", "CONTINUING")),
+        )
+        .values(status="STOPPED", partial_text=text, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
     session.commit()
     turn.finished = True
+
+
+def request_pause_turn(
+    session: Session,
+    user: User,
+    payload: AgentPauseControlInput,
+) -> AgentControlResult:
+    """受理用户主动暂停控制请求：区分“已受理正在等待安全边界（pausing）”与“已落盘暂停（paused）”，绝不覆盖已完成终态或售后草稿。"""
+    row = owned_conversation(session, user, payload.conversation_id)
+    if row.pending_draft is not None:
+        raise HTTPException(409, "当前对话正在等待售后申请确认，无法执行回答暂停")
+    has_draft = session.scalars(
+        select(ConversationTicketDraft).where(
+            ConversationTicketDraft.conversation_id == row.id,
+            ConversationTicketDraft.status.in_(("PENDING", "CONFIRMING", "CANCELLING")),
+        )
+    ).first()
+    if has_draft is not None:
+        raise HTTPException(409, "当前对话正在等待售后申请确认，无法执行回答暂停")
+
+    paused_row = session.scalars(
+        select(ConversationPausedTurn).where(
+            ConversationPausedTurn.conversation_id == row.id,
+            ConversationPausedTurn.request_id == payload.request_id,
+        )
+    ).one_or_none()
+
+    if paused_row is not None:
+        if paused_row.status == "PAUSED":
+            return AgentControlResult(
+                status="paused",
+                conversation_id=row.id,
+                request_id=payload.request_id,
+                pause_version=paused_row.pause_version,
+                partial_text=paused_row.partial_text,
+            )
+        if paused_row.status in {"COMPLETED", "STOPPED"}:
+            raise HTTPException(409, "当前回答已结束，无法暂停")
+
+    ctrl = get_owned_run_controller(
+        tenant_id=user.tenant_id,
+        user_id=user.id,
+        conversation_id=row.id,
+        request_id=payload.request_id,
+    )
+    if ctrl is None:
+        # 检查该请求是否已经正常完成或中断结束（暂停请求晚于完成）
+        msgs = list(
+            session.scalars(
+                select(ConversationMessage).where(
+                    ConversationMessage.conversation_id == row.id,
+                    ConversationMessage.request_id == payload.request_id,
+                )
+            ).all()
+        )
+        if not msgs or all(m.status != "pending" for m in msgs):
+            raise HTTPException(409, "当前回答已完成或已结束，无法暂停")
+        raise HTTPException(409, "未找到活跃中的回答任务，请刷新查看最新状态")
+
+    if ctrl.stop_requested:
+        raise HTTPException(409, "当前回答正在停止中，无法转为暂停")
+
+    now = datetime.now(timezone.utc)
+    user_msg = session.scalars(
+        select(ConversationMessage)
+        .where(
+            ConversationMessage.conversation_id == row.id,
+            ConversationMessage.request_id == payload.request_id,
+            ConversationMessage.role == "user",
+        )
+        .order_by(ConversationMessage.id)
+    ).first()
+    q_text = user_msg.message if user_msg is not None else ""
+
+    try:
+        if paused_row is None:
+            paused_row = ConversationPausedTurn(
+                id=uuid4().hex,
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                conversation_id=row.id,
+                request_id=payload.request_id,
+                pause_version=1,
+                status="PAUSING",
+                question=q_text,
+                partial_text="",
+                completed_rounds=0,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(paused_row)
+        elif paused_row.status == "CONTINUING":
+            paused_row.status = "PAUSING"
+            paused_row.updated_at = now
+        session.commit()
+    except IntegrityError:
+        # 并发双点暂停竞态：另一控制请求或流本身已率先插入该轮记录，回滚后幂等读取最新真实状态
+        session.rollback()
+        paused_row = session.scalars(
+            select(ConversationPausedTurn).where(
+                ConversationPausedTurn.conversation_id == row.id,
+                ConversationPausedTurn.request_id == payload.request_id,
+            )
+        ).one()
+        if paused_row.status in {"COMPLETED", "STOPPED"}:
+            raise HTTPException(409, "当前回答已结束，无法暂停")
+
+    # 数据库 PAUSING 记录持久化完成后再置位内存信号唤醒流协程，避免与流落盘争抢首次 INSERT
+    if not ctrl.request_pause():
+        raise HTTPException(409, "当前回答正在停止中，无法转为暂停")
+
+    ack_status: Literal["pausing", "paused"] = (
+        "paused" if paused_row.status == "PAUSED" else "pausing"
+    )
+    return AgentControlResult(
+        status=ack_status,
+        conversation_id=row.id,
+        request_id=payload.request_id,
+        pause_version=paused_row.pause_version,
+        partial_text=paused_row.partial_text,
+    )
+
+
+def pause_answer_turn(
+    session: Session,
+    user: User,
+    turn: ChatTurn,
+    partial_text: str,
+    completed_rounds: int,
+) -> PausedTurnView:
+    """当状态图在安全边界进入 `pause_checkpoint` 并完成 Checkpointer 落盘后：持久化 PAUSED 状态并释放活跃流锁。"""
+    lock_id = getattr(turn, "lock_id", None) or turn.request_id
+    for attempt in range(2):
+        now = datetime.now(timezone.utc)
+        released = session.execute(
+            update(Conversation)
+            .where(
+                Conversation.id == turn.conversation_id,
+                Conversation.user_id == user.id,
+                Conversation.tenant_id == user.tenant_id,
+                Conversation.active_request_id == lock_id,
+            )
+            .values(active_request_id=None, updated_at=now)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if released != 1:
+            session.rollback()
+            raise RuntimeError("会话锁已失效，无法保存回答暂停快照")
+
+        paused_row = session.scalars(
+            select(ConversationPausedTurn).where(
+                ConversationPausedTurn.conversation_id == turn.conversation_id,
+                ConversationPausedTurn.request_id == turn.request_id,
+            )
+        ).one_or_none()
+
+        q_text = turn.question or ""
+        if not q_text:
+            u_msg = session.scalars(
+                select(ConversationMessage)
+                .where(
+                    ConversationMessage.conversation_id == turn.conversation_id,
+                    ConversationMessage.request_id == turn.request_id,
+                    ConversationMessage.role == "user",
+                )
+                .order_by(ConversationMessage.id)
+            ).first()
+            q_text = u_msg.message if u_msg is not None else ""
+
+        if paused_row is None:
+            final_version = 1
+            paused_row = ConversationPausedTurn(
+                id=uuid4().hex,
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                conversation_id=turn.conversation_id,
+                request_id=turn.request_id,
+                pause_version=final_version,
+                status="PAUSED",
+                question=q_text,
+                partial_text=partial_text,
+                completed_rounds=completed_rounds,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(paused_row)
+        else:
+            # 若是从 CONTINUING 恢复后再次暂停，递增 pause_version 防止旧恢复令牌重放
+            final_version = (
+                paused_row.pause_version + 1
+                if turn.is_continuing
+                else max(1, paused_row.pause_version)
+            )
+            paused_row.pause_version = final_version
+            paused_row.status = "PAUSED"
+            paused_row.partial_text = partial_text
+            paused_row.completed_rounds = completed_rounds
+            if q_text:
+                paused_row.question = q_text
+            paused_row.updated_at = now
+
+        try:
+            session.commit()
+            break
+        except IntegrityError:
+            session.rollback()
+            if attempt == 1:
+                raise
+    turn.finished = True
+    return PausedTurnView(
+        request_id=turn.request_id,
+        pause_version=final_version,
+        status="PAUSED",
+        question=paused_row.question,
+        partial_text=partial_text,
+        can_continue=True,
+        can_stop=True,
+    )
+
+
+def _acquire_continue_tx(
+    session: Session,
+    user: User,
+    payload: AgentContinueInput,
+) -> ChatTurn:
+    """在单事务内通过双表 CAS 校验租户/用户/会话/原 request_id/pause_version/PAUSED 状态并抢占继续执行锁。"""
+    row = owned_conversation(session, user, payload.conversation_id)
+    if row.pending_draft is not None:
+        raise HTTPException(409, "当前对话正在等待售后申请确认，请先确认或取消售后草稿")
+
+    paused_row = session.scalars(
+        select(ConversationPausedTurn).where(
+            ConversationPausedTurn.conversation_id == row.id,
+            ConversationPausedTurn.request_id == payload.request_id,
+            ConversationPausedTurn.user_id == user.id,
+            ConversationPausedTurn.tenant_id == user.tenant_id,
+        )
+    ).one_or_none()
+    if paused_row is None:
+        raise HTTPException(409, "找不到可继续的暂停任务，请刷新对话")
+    if paused_row.status != "PAUSED" or paused_row.pause_version != payload.pause_version:
+        raise HTTPException(409, "该暂停回答正在继续、已更新或已停止，请勿重复操作")
+
+    now = datetime.now(timezone.utc)
+    stale_before = now - STALE_LEASE
+    new_lock_id = uuid4().hex
+
+    conv_updated = session.execute(
+        update(Conversation)
+        .where(
+            Conversation.id == row.id,
+            Conversation.user_id == user.id,
+            Conversation.tenant_id == user.tenant_id,
+            Conversation.pending_draft.is_(None),
+            or_(
+                Conversation.active_request_id.is_(None),
+                Conversation.updated_at < stale_before,
+            ),
+        )
+        .values(active_request_id=new_lock_id, updated_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+
+    pause_updated = session.execute(
+        update(ConversationPausedTurn)
+        .where(
+            ConversationPausedTurn.id == paused_row.id,
+            ConversationPausedTurn.user_id == user.id,
+            ConversationPausedTurn.tenant_id == user.tenant_id,
+            ConversationPausedTurn.request_id == payload.request_id,
+            ConversationPausedTurn.pause_version == payload.pause_version,
+            ConversationPausedTurn.status == "PAUSED",
+        )
+        .values(status="CONTINUING", updated_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+
+    if conv_updated != 1 or pause_updated != 1:
+        session.rollback()
+        raise HTTPException(409, "该暂停回答已在其他窗口处理，请刷新对话")
+
+    # 仅加载早于本轮的前序 complete 历史消息，绝不重复写入本轮已落库的 pending user 消息！
+    complete_rows = [
+        item
+        for item in saved_messages(session, row.id)
+        if item.status == "complete"
+        and item.role != "system"
+        and item.request_id != paused_row.request_id
+    ]
+    session.commit()
+    return ChatTurn(
+        conversation_id=row.id,
+        title=row.title,
+        request_id=paused_row.request_id,
+        messages=[],
+        lock_id=new_lock_id,
+        question=paused_row.question,
+        history_records=complete_rows,
+        pause_version=paused_row.pause_version,
+        is_continuing=True,
+        prior_partial_text=paused_row.partial_text,
+    )
+
+
+async def begin_continue_turn(
+    session: Session,
+    user: User,
+    payload: AgentContinueInput,
+    checkpointer,
+) -> ChatTurn:
+    """开启“继续回答”流前的鉴权、检查点完整性核验与双表原子抢锁。"""
+    row = await run_in_threadpool(owned_conversation, session, user, payload.conversation_id)
+    paused_row = await run_in_threadpool(
+        lambda: session.scalars(
+            select(ConversationPausedTurn).where(
+                ConversationPausedTurn.conversation_id == row.id,
+                ConversationPausedTurn.request_id == payload.request_id,
+                ConversationPausedTurn.user_id == user.id,
+                ConversationPausedTurn.tenant_id == user.tenant_id,
+            )
+        ).one_or_none()
+    )
+    if paused_row is None:
+        raise HTTPException(409, "找不到可继续的暂停任务，请刷新对话")
+    if paused_row.status != "PAUSED" or paused_row.pause_version != payload.pause_version:
+        raise HTTPException(409, "该暂停回答正在继续、已更新或已停止，请勿重复操作")
+
+    cp_unavailable, cp_values, cp_interrupt = await _inspect_checkpoint(checkpointer, row.id)
+    valid_pause_cp = (
+        not cp_unavailable
+        and cp_interrupt is not None
+        and cp_interrupt.get("kind") == "user_pause"
+        and cp_interrupt.get("request_id") == payload.request_id
+        and (cp_values or {}).get("request_id") == payload.request_id
+    )
+    if not valid_pause_cp:
+        logger.error(
+            "检测到回答暂停快照缺失或不匹配 conversation_id=%s request_id=%s",
+            row.id,
+            payload.request_id,
+        )
+        report_control_diagnostic(
+            stage="pause_continue",
+            event="pause_continue_checkpoint_missing",
+            conversation_id=row.id,
+            request_id=payload.request_id,
+            reason="回答暂停快照已丢失或不可恢复",
+        )
+        raise HTTPException(
+            409,
+            "回答暂停快照已丢失或不可恢复，无法继续生成；请点击停止回答后重新提问",
+        )
+
+    return await run_in_threadpool(_acquire_continue_tx, session, user, payload)
+
+
+def release_continue_lock_on_error(session: Session, turn: ChatTurn) -> None:
+    """当继续回答流中途遇到上游错误或客户端网络意外断连时：回退回 PAUSED 并释放执行锁，避免会话卡死在 CONTINUING。"""
+    if turn.finished:
+        return
+    session.rollback()
+    now = datetime.now(timezone.utc)
+    lock_id = getattr(turn, "lock_id", None) or turn.request_id
+    session.execute(
+        update(Conversation)
+        .where(
+            Conversation.id == turn.conversation_id,
+            Conversation.active_request_id == lock_id,
+        )
+        .values(active_request_id=None, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    session.execute(
+        update(ConversationPausedTurn)
+        .where(
+            ConversationPausedTurn.conversation_id == turn.conversation_id,
+            ConversationPausedTurn.request_id == turn.request_id,
+            ConversationPausedTurn.status == "CONTINUING",
+        )
+        .values(status="PAUSED", updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    session.commit()
+    turn.finished = True
+
+
+def finalize_stopped_turn_in_db(
+    session: Session,
+    user: User,
+    conversation_id: str,
+    request_id: str,
+    partial_text: str | None = None,
+    lock_id: str | None = None,
+) -> str:
+    """在数据库内将运行中或已暂停的指定轮次原子收尾为已停止（保留已有文字并标为 interrupted，不污染后续上下文）。"""
+    session.rollback()
+    row = owned_conversation(session, user, conversation_id)
+    now = datetime.now(timezone.utc)
+
+    paused_row = session.scalars(
+        select(ConversationPausedTurn).where(
+            ConversationPausedTurn.conversation_id == row.id,
+            ConversationPausedTurn.request_id == request_id,
+        )
+    ).one_or_none()
+
+    if paused_row is not None and paused_row.status == "COMPLETED":
+        raise HTTPException(409, "当前回答已完成，无法停止")
+
+    final_partial = (
+        partial_text
+        if partial_text is not None
+        else (paused_row.partial_text if paused_row is not None else "")
+    )
+
+    if paused_row is not None and paused_row.status == "STOPPED":
+        return paused_row.partial_text
+
+    if paused_row is not None:
+        updated = session.execute(
+            update(ConversationPausedTurn)
+            .where(
+                ConversationPausedTurn.id == paused_row.id,
+                ConversationPausedTurn.status != "COMPLETED",
+            )
+            .values(status="STOPPED", partial_text=final_partial, updated_at=now)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if updated != 1:
+            session.rollback()
+            raise HTTPException(409, "当前回答已完成，无法停止")
+    else:
+        # 从未暂停直接点击停止：核验该 request_id 尚未完成
+        msgs = list(
+            session.scalars(
+                select(ConversationMessage).where(
+                    ConversationMessage.conversation_id == row.id,
+                    ConversationMessage.request_id == request_id,
+                )
+            ).all()
+        )
+        if not msgs or all(m.status == "complete" for m in msgs):
+            raise HTTPException(409, "当前回答已完成或不存在，无法停止")
+        u_msg = next((m for m in msgs if m.role == "user"), None)
+        session.add(
+            ConversationPausedTurn(
+                id=uuid4().hex,
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                conversation_id=row.id,
+                request_id=request_id,
+                pause_version=1,
+                status="STOPPED",
+                question=u_msg.message if u_msg is not None else "",
+                partial_text=final_partial,
+                completed_rounds=0,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    # 释放属于本轮（或当前无活跃流）的会话锁
+    lock_cond = (
+        Conversation.active_request_id == lock_id
+        if lock_id
+        else or_(
+            Conversation.active_request_id == request_id,
+            Conversation.active_request_id.is_not(None),
+        )
+    )
+    if lock_id or row.pending_draft is None:
+        session.execute(
+            update(Conversation)
+            .where(Conversation.id == row.id, lock_cond)
+            .values(active_request_id=None, updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+
+    session.execute(
+        update(ConversationMessage)
+        .where(
+            ConversationMessage.conversation_id == row.id,
+            ConversationMessage.request_id == request_id,
+            ConversationMessage.status == "pending",
+        )
+        .values(status="interrupted")
+    )
+
+    has_stop_assistant = session.scalars(
+        select(ConversationMessage).where(
+            ConversationMessage.conversation_id == row.id,
+            ConversationMessage.request_id == request_id,
+            ConversationMessage.role == "assistant",
+            ConversationMessage.status == "interrupted",
+        )
+    ).first()
+    if has_stop_assistant is None:
+        session.add(
+            ConversationMessage(
+                conversation_id=row.id,
+                request_id=request_id,
+                role="assistant",
+                message=final_partial,
+                content={
+                    "role": "assistant",
+                    "content": final_partial,
+                    "error": "已停止回答",
+                    "stopped": True,
+                },
+                status="interrupted",
+                created_at=now,
+            )
+        )
+    session.commit()
+    return final_partial
+
+
+async def stop_turn_by_user(
+    session: Session,
+    user: User,
+    payload: AgentPauseControlInput,
+    checkpointer,
+) -> AgentControlResult:
+    """用户点击“停止回答”控制接口：若仍在运行则发信号令流主动退出收尾；若已处于暂停态则直接原子终止并清理快照。"""
+    row = await run_in_threadpool(owned_conversation, session, user, payload.conversation_id)
+    if row.pending_draft is not None:
+        raise HTTPException(409, "当前对话正在等待售后申请确认，请点击取消申请而非停止回答")
+
+    ctrl = get_owned_run_controller(
+        tenant_id=user.tenant_id,
+        user_id=user.id,
+        conversation_id=row.id,
+        request_id=payload.request_id,
+    )
+    if ctrl is not None:
+        ctrl.request_stop()
+        # 短暂等待运行流自行收尾（TestClient 同步流或异步并发流均安全）
+        for _ in range(30):
+            if (
+                get_owned_run_controller(
+                    tenant_id=user.tenant_id,
+                    user_id=user.id,
+                    conversation_id=row.id,
+                    request_id=payload.request_id,
+                )
+                is None
+            ):
+                break
+            await asyncio.sleep(0.02)
+
+    final_partial = await run_in_threadpool(
+        finalize_stopped_turn_in_db,
+        session,
+        user,
+        row.id,
+        payload.request_id,
+        None,
+        ctrl.lock_id if ctrl is not None else None,
+    )
+    if checkpointer is not None:
+        try:
+            await checkpointer.adelete_thread(row.id)
+        except Exception:
+            logger.exception("停止回答清理检查点异常 conversation_id=%s", row.id)
+
+    return AgentControlResult(
+        status="stopped",
+        conversation_id=row.id,
+        request_id=payload.request_id,
+        pause_version=1,
+        partial_text=final_partial,
+    )
 
 
 def release_resume_lock(session: Session, turn: ChatTurn) -> None:
@@ -811,9 +1443,19 @@ async def reconcile_conversation_state(
                     Ticket.idempotency_key == latest.idempotency_key,
                 )
             ).one_or_none()
-        return conv, latest, matched_ticket
+        latest_paused = session.scalars(
+            select(ConversationPausedTurn)
+            .where(
+                ConversationPausedTurn.conversation_id == conversation_id,
+                ConversationPausedTurn.status.in_(("PAUSING", "PAUSED", "CONTINUING")),
+            )
+            .order_by(ConversationPausedTurn.updated_at.desc())
+        ).first()
+        return conv, latest, matched_ticket, latest_paused
 
-    row, latest_draft, matched_ticket = await run_in_threadpool(_load_draft_and_ticket)
+    row, latest_draft, matched_ticket, latest_paused = await run_in_threadpool(
+        _load_draft_and_ticket
+    )
     cp_unavailable, cp_values, cp_interrupt = await _inspect_checkpoint(
         checkpointer, conversation_id
     )
@@ -829,14 +1471,39 @@ async def reconcile_conversation_state(
                 "pending_draft": PendingTicketDraft(**public_draft_dict(latest_draft)),
                 "draft_status": latest_draft.status,
                 "can_cancel": False,
+                "paused_turn": None,
             }
         if row.pending_draft:
             return {
                 "pending_draft": PendingTicketDraft(**public_draft_dict(row.pending_draft)),
                 "draft_status": "PENDING",
                 "can_cancel": False,
+                "paused_turn": None,
             }
-        return {"pending_draft": None, "draft_status": None, "can_cancel": False}
+        if latest_paused is not None:
+            p_status: Literal["PAUSING", "CONTINUING"] = (
+                "PAUSING" if latest_paused.status == "PAUSING" else "CONTINUING"
+            )
+            return {
+                "pending_draft": None,
+                "draft_status": None,
+                "can_cancel": False,
+                "paused_turn": PausedTurnView(
+                    request_id=latest_paused.request_id,
+                    pause_version=latest_paused.pause_version,
+                    status=p_status,
+                    question=latest_paused.question,
+                    partial_text=latest_paused.partial_text,
+                    can_continue=False,
+                    can_stop=True,
+                ),
+            }
+        return {
+            "pending_draft": None,
+            "draft_status": None,
+            "can_cancel": False,
+            "paused_turn": None,
+        }
 
     # 情况 1：图已在检查点暂停，但业务库尚未提交 PENDING 决策记录（pause_turn 写库前崩溃）
     cp_draft = (cp_values or {}).get("pending_draft") if isinstance(cp_values, dict) else None
@@ -1121,15 +1788,88 @@ async def reconcile_conversation_state(
             "can_cancel": bool(genuinely_missing and matched_ticket is None),
         }
 
-    # 情况 3：业务已终结（无未完成草稿），但检查点仍残留旧中断 -> 隔离并清理旧断点
+    # 情况 2.5：存在未终结的用户主动暂停回答记录（PAUSING / PAUSED / CONTINUING）且无活跃执行锁
+    if latest_paused is not None:
+        matches_pause_cp = (
+            not cp_unavailable
+            and cp_interrupt is not None
+            and cp_interrupt.get("kind") == "user_pause"
+            and cp_interrupt.get("request_id") == latest_paused.request_id
+            and (cp_values or {}).get("request_id") == latest_paused.request_id
+        )
+        if matches_pause_cp:
+            if latest_paused.status != "PAUSED":
+                def _repair_pause_to_paused():
+                    session.execute(
+                        update(ConversationPausedTurn)
+                        .where(ConversationPausedTurn.id == latest_paused.id)
+                        .values(status="PAUSED", updated_at=datetime.now(timezone.utc))
+                    )
+                    session.execute(
+                        update(Conversation)
+                        .where(Conversation.id == conversation_id)
+                        .values(active_request_id=None)
+                    )
+                    session.commit()
+
+                await run_in_threadpool(_repair_pause_to_paused)
+            return {
+                "pending_draft": None,
+                "draft_status": None,
+                "can_cancel": False,
+                "paused_turn": PausedTurnView(
+                    request_id=latest_paused.request_id,
+                    pause_version=latest_paused.pause_version,
+                    status="PAUSED",
+                    question=latest_paused.question,
+                    partial_text=latest_paused.partial_text,
+                    can_continue=True,
+                    can_stop=True,
+                ),
+            }
+
+        # 检查点快照缺失或不匹配：标记 RECOVERY_REQUIRED，禁止悄悄重提，允许用户点击“停止回答”安全退出
+        logger.warning(
+            "检测到暂停回答检查点缺失 conversation_id=%s request_id=%s",
+            conversation_id,
+            latest_paused.request_id,
+        )
+        report_control_diagnostic(
+            stage="pause_reconcile",
+            event="pause_checkpoint_missing",
+            conversation_id=conversation_id,
+            request_id=latest_paused.request_id,
+            reason="回答暂停快照已丢失或不可恢复",
+        )
+        return {
+            "pending_draft": None,
+            "draft_status": None,
+            "can_cancel": False,
+            "paused_turn": PausedTurnView(
+                request_id=latest_paused.request_id,
+                pause_version=latest_paused.pause_version,
+                status="RECOVERY_REQUIRED",
+                question=latest_paused.question,
+                partial_text=latest_paused.partial_text,
+                can_continue=False,
+                can_stop=True,
+            ),
+        }
+
+    # 情况 3：业务已终结（无未完成草稿也无未完成暂停任务），但检查点仍残留旧中断 -> 隔离并清理旧断点
     if checkpointer is not None and not cp_unavailable and cp_interrupt is not None:
         await checkpointer.adelete_thread(conversation_id)
 
-    return {"pending_draft": None, "draft_status": None, "can_cancel": False}
+    return {
+        "pending_draft": None,
+        "draft_status": None,
+        "can_cancel": False,
+        "paused_turn": None,
+    }
 
 
 async def reconcile_all_unfinished_on_startup(session_factory, checkpointer) -> None:
-    """应用启动时扫描存在挂起草稿或未完成决策记录的会话，执行无用户态的安全对账。"""
+    """应用启动时扫描存在挂起草稿、未完成决策记录或暂停任务的会话，执行无用户态的安全对账。"""
     with session_factory() as session:
         ids_from_conv = list(
             session.scalars(
@@ -1143,7 +1883,14 @@ async def reconcile_all_unfinished_on_startup(session_factory, checkpointer) -> 
                 )
             ).all()
         )
-        candidate_ids = sorted(set(ids_from_conv + ids_from_draft))
+        ids_from_paused = list(
+            session.scalars(
+                select(ConversationPausedTurn.conversation_id).where(
+                    ConversationPausedTurn.status.in_(("PAUSING", "PAUSED", "CONTINUING"))
+                )
+            ).all()
+        )
+        candidate_ids = sorted(set(ids_from_conv + ids_from_draft + ids_from_paused))
 
     for cid in candidate_ids:
         with session_factory() as session:

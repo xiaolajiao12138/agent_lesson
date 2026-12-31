@@ -98,6 +98,21 @@ class Settings:
     # Refresh_Token有效期：默认七天用于无感续期
     refresh_token_ttl_seconds: int = 7 * 24 * 3600
     checkpoint_db_path: str = ""
+    # ---- 第五阶段：长期记忆与上下文工程（Context Engineering）配置 ----
+    # 单次模型请求允许的最大上下文 Token 总预算（含输入上下文 + 工具 Schema + 预留输出空间）
+    context_max_tokens: int = 16000
+    # 为模型回复与工具调用 JSON 预留的输出 Token 空间
+    context_reserved_output_tokens: int = 2000
+    # 触发早期历史对话自动增量摘要的上下文 Token 阈值
+    context_summary_threshold: int = 10000
+    # 触发压缩/摘要时，至少保留最近多少轮完整对话不参与摘要归档
+    context_recent_turns: int = 6
+    # 单次对话最多注入模型上下文的用户长期偏好记忆条数
+    memory_max_items: int = 10
+    # 全局长期记忆总开关（关闭后全局停止提取与注入长期记忆）
+    memory_enabled: bool = True
+    # 会话历史自动增量摘要总开关
+    context_summary_enabled: bool = True
 
     @property
     def model_configured(self) -> bool:
@@ -197,4 +212,34 @@ class Settings:
                 )
             ),
             checkpoint_db_path=values.get("ORDER_CHECKPOINT_DB_PATH", defaults.checkpoint_db_path),
+            context_max_tokens=int(
+                values.get("ORDER_CONTEXT_MAX_TOKENS", str(defaults.context_max_tokens))
+            ),
+            context_reserved_output_tokens=int(
+                values.get(
+                    "ORDER_CONTEXT_RESERVED_OUTPUT_TOKENS",
+                    str(defaults.context_reserved_output_tokens),
+                )
+            ),
+            context_summary_threshold=int(
+                values.get(
+                    "ORDER_CONTEXT_SUMMARY_THRESHOLD",
+                    str(defaults.context_summary_threshold),
+                )
+            ),
+            context_recent_turns=int(
+                values.get("ORDER_CONTEXT_RECENT_TURNS", str(defaults.context_recent_turns))
+            ),
+            memory_max_items=int(
+                values.get("ORDER_MEMORY_MAX_ITEMS", str(defaults.memory_max_items))
+            ),
+            memory_enabled=parse_bool(
+                values.get("ORDER_MEMORY_ENABLED", "true" if defaults.memory_enabled else "false")
+            ),
+            context_summary_enabled=parse_bool(
+                values.get(
+                    "ORDER_CONTEXT_SUMMARY_ENABLED",
+                    "true" if defaults.context_summary_enabled else "false",
+                )
+            ),
         )

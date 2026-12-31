@@ -1,6 +1,77 @@
 {
   "components": {
     "schemas": {
+      "AgentContinueInput": {
+        "additionalProperties": false,
+        "description": "用户点击“继续回答”从暂停断点恢复执行的流式接口入参（携带 pause_version 防并发重放）。",
+        "properties": {
+          "conversation_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "pause_version": {
+            "description": "当前已暂停快照的版本号",
+            "minimum": 1.0,
+            "title": "Pause Version",
+            "type": "integer"
+          },
+          "request_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "request_id",
+          "pause_version"
+        ],
+        "title": "AgentContinueInput",
+        "type": "object"
+      },
+      "AgentControlResult": {
+        "description": "暂停或停止控制通道的同步回执响应。",
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "partial_text": {
+            "default": "",
+            "title": "Partial Text",
+            "type": "string"
+          },
+          "pause_version": {
+            "default": 1,
+            "title": "Pause Version",
+            "type": "integer"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pausing",
+              "paused",
+              "stopped",
+              "already_finished"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "conversation_id",
+          "request_id"
+        ],
+        "title": "AgentControlResult",
+        "type": "object"
+      },
       "AgentInput": {
         "additionalProperties": false,
         "description": "智能体问答接口（同步问答与 SSE 流式问答）的请求入参模型。\n\n【作用是什么】\n接收本轮用户提问 `message`、可选的历史兼容列表 `history` 以及多轮续聊标识 `conversation_id`。",
@@ -37,6 +108,30 @@
           "message"
         ],
         "title": "AgentInput",
+        "type": "object"
+      },
+      "AgentPauseControlInput": {
+        "additionalProperties": false,
+        "description": "用户主动请求暂停或停止本轮回答的控制通道入参。",
+        "properties": {
+          "conversation_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "request_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Request Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "request_id"
+        ],
+        "title": "AgentPauseControlInput",
         "type": "object"
       },
       "AgentResumeInput": {
@@ -83,6 +178,43 @@
           "action"
         ],
         "title": "AgentResumeInput",
+        "type": "object"
+      },
+      "ApiResponse_AgentControlResult_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentControlResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[AgentControlResult]",
         "type": "object"
       },
       "ApiResponse_ConversationDetail_": {
@@ -196,6 +328,117 @@
         "title": "ApiResponse[LoginResult]",
         "type": "object"
       },
+      "ApiResponse_MemoryClearResult_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemoryClearResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[MemoryClearResult]",
+        "type": "object"
+      },
+      "ApiResponse_MemoryOverviewResult_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemoryOverviewResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[MemoryOverviewResult]",
+        "type": "object"
+      },
+      "ApiResponse_MemorySettingResult_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MemorySettingResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[MemorySettingResult]",
+        "type": "object"
+      },
       "ApiResponse_NoneType_": {
         "properties": {
           "code": {
@@ -299,6 +542,43 @@
           }
         },
         "title": "ApiResponse[Union[agentticketsResult, NoneType]]",
+        "type": "object"
+      },
+      "ApiResponse_UserMemoryItem_": {
+        "properties": {
+          "code": {
+            "default": 200,
+            "title": "Code",
+            "type": "integer"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UserMemoryItem"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "default": "操作成功",
+            "title": "Message",
+            "type": "string"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "title": "ApiResponse[UserMemoryItem]",
         "type": "object"
       },
       "ApiResponse_UserView_": {
@@ -654,6 +934,16 @@
             "title": "Messages",
             "type": "array"
           },
+          "paused_turn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PausedTurnView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pending_draft": {
             "anyOf": [
               {
@@ -962,6 +1252,148 @@
         "title": "LoginResult",
         "type": "object"
       },
+      "MemoryClearResult": {
+        "description": "清空全部长期记忆的响应。",
+        "properties": {
+          "deleted_count": {
+            "title": "Deleted Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deleted_count"
+        ],
+        "title": "MemoryClearResult",
+        "type": "object"
+      },
+      "MemoryCreateInput": {
+        "additionalProperties": false,
+        "description": "前端记忆管理中心新增（或按同业务键幂等保存）单条长期记忆的入参。",
+        "properties": {
+          "memory_key": {
+            "enum": [
+              "order_default_status",
+              "ticket_default_status",
+              "response_style",
+              "display_format",
+              "order_sort",
+              "order_time_range"
+            ],
+            "title": "Memory Key",
+            "type": "string"
+          },
+          "memory_type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "order_query_preference",
+                  "ticket_query_preference",
+                  "response_style",
+                  "display_format",
+                  "sort_preference",
+                  "common_filter"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memory Type"
+          },
+          "memory_value": {
+            "additionalProperties": true,
+            "title": "Memory Value",
+            "type": "object"
+          }
+        },
+        "required": [
+          "memory_key",
+          "memory_value"
+        ],
+        "title": "MemoryCreateInput",
+        "type": "object"
+      },
+      "MemoryOverviewResult": {
+        "description": "记忆管理中心首页聚合响应（开关状态 + 已保存记忆列表）。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UserMemoryItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "memory_enabled": {
+            "title": "Memory Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "memory_enabled",
+          "items"
+        ],
+        "title": "MemoryOverviewResult",
+        "type": "object"
+      },
+      "MemorySettingInput": {
+        "additionalProperties": false,
+        "description": "更新用户长期记忆功能开启/关闭状态的入参。",
+        "properties": {
+          "memory_enabled": {
+            "title": "Memory Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "memory_enabled"
+        ],
+        "title": "MemorySettingInput",
+        "type": "object"
+      },
+      "MemorySettingResult": {
+        "description": "用户长期记忆开关更新响应。",
+        "properties": {
+          "memory_enabled": {
+            "title": "Memory Enabled",
+            "type": "boolean"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "memory_enabled",
+          "updated_at"
+        ],
+        "title": "MemorySettingResult",
+        "type": "object"
+      },
+      "MemoryUpdateInput": {
+        "additionalProperties": false,
+        "description": "前端记忆管理中心编辑已有长期记忆的入参（携带 version 乐观锁防并发覆盖）。",
+        "properties": {
+          "memory_value": {
+            "additionalProperties": true,
+            "title": "Memory Value",
+            "type": "object"
+          },
+          "version": {
+            "description": "当前记忆版本号（乐观锁校验）",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "memory_value",
+          "version"
+        ],
+        "title": "MemoryUpdateInput",
+        "type": "object"
+      },
       "OrderInput": {
         "additionalProperties": false,
         "description": "订单查询/提交通用入参模型。\n\n【作用是什么】\n承载订单号过滤、状态过滤、分页参数（`page` / `page_size`）及金额字段，\n并通过 `extra=\"forbid\"` 拒绝未定义的额外输入字段。",
@@ -1059,6 +1491,57 @@
           "status"
         ],
         "title": "OrderUpdateInput",
+        "type": "object"
+      },
+      "PausedTurnView": {
+        "additionalProperties": false,
+        "description": "返回给前端会话详情的已暂停回答状态视图（用于跨刷新、重开与重启恢复原回答卡片）。",
+        "properties": {
+          "can_continue": {
+            "default": true,
+            "title": "Can Continue",
+            "type": "boolean"
+          },
+          "can_stop": {
+            "default": true,
+            "title": "Can Stop",
+            "type": "boolean"
+          },
+          "partial_text": {
+            "default": "",
+            "title": "Partial Text",
+            "type": "string"
+          },
+          "pause_version": {
+            "title": "Pause Version",
+            "type": "integer"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "request_id": {
+            "title": "Request Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "PAUSING",
+              "PAUSED",
+              "CONTINUING",
+              "RECOVERY_REQUIRED"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "pause_version",
+          "status",
+          "question"
+        ],
+        "title": "PausedTurnView",
         "type": "object"
       },
       "PendingTicketDraft": {
@@ -1189,6 +1672,104 @@
           "created_at"
         ],
         "title": "TicketEventResult",
+        "type": "object"
+      },
+      "UserMemoryItem": {
+        "description": "单条长期记忆对外响应视图。",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "display_text": {
+            "title": "Display Text",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "memory_key": {
+            "enum": [
+              "order_default_status",
+              "ticket_default_status",
+              "response_style",
+              "display_format",
+              "order_sort",
+              "order_time_range"
+            ],
+            "title": "Memory Key",
+            "type": "string"
+          },
+          "memory_type": {
+            "enum": [
+              "order_query_preference",
+              "ticket_query_preference",
+              "response_style",
+              "display_format",
+              "sort_preference",
+              "common_filter"
+            ],
+            "title": "Memory Type",
+            "type": "string"
+          },
+          "memory_type_label": {
+            "title": "Memory Type Label",
+            "type": "string"
+          },
+          "memory_value": {
+            "additionalProperties": true,
+            "title": "Memory Value",
+            "type": "object"
+          },
+          "source": {
+            "enum": [
+              "user_message",
+              "manual"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "source_conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Conversation Id"
+          },
+          "source_label": {
+            "title": "Source Label",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "memory_type",
+          "memory_type_label",
+          "memory_key",
+          "memory_value",
+          "display_text",
+          "source",
+          "source_label",
+          "version",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "UserMemoryItem",
         "type": "object"
       },
       "UserView": {
@@ -1418,6 +1999,124 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/agent/answer/continue": {
+      "post": {
+        "description": "用户点击“继续回答”从已确认暂停断点恢复生成的流式接口（SSE）。",
+        "operationId": "agentanswer_continue_api_agent_answer_continue_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentContinueInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agentanswer Continue",
+        "tags": [
+          "智能客服"
+        ]
+      }
+    },
+    "/api/agent/answer/pause": {
+      "post": {
+        "description": "用户主动暂停当前回答的独立控制通道接口（区分 pausing 已受理与 paused 已落盘，不直接 abort 原 SSE）。",
+        "operationId": "agentanswer_pause_api_agent_answer_pause_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentPauseControlInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_AgentControlResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agentanswer Pause",
+        "tags": [
+          "智能客服"
+        ]
+      }
+    },
     "/api/agent/answer/resume": {
       "post": {
         "description": "人工确认或取消售后工单草稿的断点恢复流式接口（SSE）。",
@@ -1471,6 +2170,66 @@
           }
         },
         "summary": "Agentanswer Resume",
+        "tags": [
+          "智能客服"
+        ]
+      }
+    },
+    "/api/agent/answer/stop": {
+      "post": {
+        "description": "用户主动停止运行中或已暂停的回答（保留已有文字标记已停止，释放资源并禁止旧恢复请求）。",
+        "operationId": "agentanswer_stop_api_agent_answer_stop_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentPauseControlInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_AgentControlResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agentanswer Stop",
         "tags": [
           "智能客服"
         ]
@@ -2230,6 +2989,360 @@
         "summary": "Patch Knowledge Status",
         "tags": [
           "知识库"
+        ]
+      }
+    },
+    "/api/memories": {
+      "delete": {
+        "description": "清空当前登录用户的全部长期记忆（必须携带 `confirm=true` 二次确认）。",
+        "operationId": "clear_all_my_memories_api_memories_delete",
+        "parameters": [
+          {
+            "description": "必须显式传入 confirm=true 二次确认后才允许清空全部记忆",
+            "in": "query",
+            "name": "confirm",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "必须显式传入 confirm=true 二次确认后才允许清空全部记忆",
+              "title": "Confirm",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_MemoryClearResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clear All My Memories",
+        "tags": [
+          "用户长期记忆"
+        ]
+      },
+      "get": {
+        "description": "查看当前登录用户的长期记忆开关状态与已保存记忆列表。",
+        "operationId": "get_my_memories_api_memories_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_MemoryOverviewResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get My Memories",
+        "tags": [
+          "用户长期记忆"
+        ]
+      },
+      "post": {
+        "description": "手动新增（或对相同业务键幂等更新）当前登录用户的一条长期偏好记忆。",
+        "operationId": "create_my_memory_api_memories_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryCreateInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_UserMemoryItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create My Memory",
+        "tags": [
+          "用户长期记忆"
+        ]
+      }
+    },
+    "/api/memories/settings": {
+      "put": {
+        "description": "开启或关闭当前登录用户的长期记忆功能（关闭时保留已有记忆数据不删除）。",
+        "operationId": "update_my_memory_settings_api_memories_settings_put",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemorySettingInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_MemorySettingResult_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update My Memory Settings",
+        "tags": [
+          "用户长期记忆"
+        ]
+      }
+    },
+    "/api/memories/{memory_id}": {
+      "delete": {
+        "description": "按 ID 删除当前登录用户的单条长期记忆。",
+        "operationId": "delete_my_single_memory_api_memories__memory_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "memory_id",
+            "required": true,
+            "schema": {
+              "title": "Memory Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_NoneType_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete My Single Memory",
+        "tags": [
+          "用户长期记忆"
+        ]
+      },
+      "put": {
+        "description": "按 ID 与乐观锁版本号编辑当前登录用户的单条长期记忆。",
+        "operationId": "update_my_memory_api_memories__memory_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "memory_id",
+            "required": true,
+            "schema": {
+              "title": "Memory Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryUpdateInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiResponse_UserMemoryItem_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update My Memory",
+        "tags": [
+          "用户长期记忆"
         ]
       }
     },

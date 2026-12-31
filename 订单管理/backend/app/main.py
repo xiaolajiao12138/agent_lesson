@@ -36,8 +36,10 @@ from .core.llm import create_async_openai_client
 from .core.rate_limit import SlidingwindowLimiter
 from .core.security import hash_password
 from .db import Base, build_engine
+from .models import memory as _memory_models  # noqa: F401
 from .models.user import User
 from .services.conversations import reconcile_all_unfinished_on_startup
+from .services.memory import SQLAlchemyMemoryStore
 
 # 挂载到 "uvicorn.error" 命名空间的子日志器：
 # 【作用是什么】复用 Uvicorn 已配置好的终端日志 Handler 与日志级别，输出带 request_id 的请求日志与异常栈。
@@ -178,6 +180,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Pydantic 响应或读取其字段；设 `expire_on_commit=False` 可防止提交后访问属性触发隐式二次查询或
     # 在 Session 关闭后抛出 `DetachedInstanceError`。
     app.state.sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    # 挂载对接 agent_user_memories 业务表的 LangGraph BaseStore 持久化长期记忆存储
+    app.state.memory_store = SQLAlchemyMemoryStore(app.state.sessions)
     # 配置跨域资源共享（CORS）中间件：
     # 【作用是什么】允许来自白名单源（默认 Vite 前端 5174 端口）的浏览器跨域调用后端 API 并处理预检 OPTIONS 请求。
     # 【类似的方法】在开发期完全依赖 Vite `server.proxy` 反向代理，或在 Nginx 层统一加 `Access-Control-Allow-*` 响应头。

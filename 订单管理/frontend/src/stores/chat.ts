@@ -5,6 +5,7 @@ import type {
   ConversationDetail,
   ConversationSummary,
   DraftStatus,
+  PausedTurnView,
   PendingTicketDraft,
   User,
 } from '../types';
@@ -22,20 +23,40 @@ function loadPointer(owner: string) {
 }
 function visibleMessages(detail: ConversationDetail): ChatViewMessage[] {
   let question = '';
-  return detail.messages.flatMap((row): ChatViewMessage[] => {
+  const base = detail.messages.flatMap((row): ChatViewMessage[] => {
     if (row.role !== 'user' && row.role !== 'assistant') return [];
     if (row.role === 'assistant' &&
         (Array.isArray(row.content.tool_calls) || (!row.message && row.status === 'complete'))) return [];
     if (row.role === 'user') question = row.message;
+    const isStopped = row.role === 'assistant' && Boolean(row.content.stopped);
     return [{
       id: String(row.id), role: row.role, content: row.message,
       question: row.role === 'assistant' ? question : undefined,
       route: row.content.answer?.route, order_id: row.content.answer?.order_id,
       ticket: row.role === 'assistant' && row.content.ticket ? row.content.ticket : undefined,
-      error: row.role === 'assistant' && row.status !== 'complete',
-      errorText: row.status !== 'complete' ? (row.content.error || '上次回答未完成，请重新发送') : undefined,
+      stopped: isStopped || undefined,
+      error: row.role === 'assistant' && row.status !== 'complete' && !isStopped,
+      errorText: (row.status !== 'complete' && !isStopped)
+        ? (row.content.error || '上次回答未完成，请重新发送')
+        : undefined,
     }];
   });
+  const pt = detail.paused_turn;
+  if (pt) {
+    base.push({
+      id: `paused-${pt.request_id}`,
+      role: 'assistant',
+      content: pt.partial_text || '',
+      question: pt.question,
+      request_id: pt.request_id,
+      paused: pt.status === 'PAUSED' || pt.status === 'RECOVERY_REQUIRED',
+      pausing: pt.status === 'PAUSING',
+      streaming: pt.status === 'PAUSING' || pt.status === 'CONTINUING',
+      pauseRecoveryRequired: pt.status === 'RECOVERY_REQUIRED',
+      progress: pt.status === 'PAUSING' ? '正在等待安全暂停点…' : '正在继续生成…',
+    });
+  }
+  return base;
 }
 
 export const useChatStore = defineStore('chat', {
@@ -48,6 +69,7 @@ export const useChatStore = defineStore('chat', {
     draftStatus: null as DraftStatus | null,
     canCancel: false,
     draftQuestion: '',
+    pausedTurn: null as PausedTurnView | null,
   }),
   actions: {
     clear() {
@@ -55,6 +77,9 @@ export const useChatStore = defineStore('chat', {
       const generation = this.generation + 1;
       this.$reset();
       this.generation = generation;
+    },
+    setPausedTurn(paused: PausedTurnView | null) {
+      this.pausedTurn = paused;
     },
     setPendingDraft(
       draft: PendingTicketDraft | null,
@@ -100,6 +125,7 @@ export const useChatStore = defineStore('chat', {
       this.draftStatus = detail.draft_status ?? (draft ? 'PENDING' : null);
       this.canCancel = Boolean(detail.can_cancel);
       this.draftQuestion = draft?.question ?? '';
+      this.pausedTurn = detail.paused_turn ?? null;
       savePointer(this.owner, detail.id);
     },
     async reloadCurrentConversation() {
@@ -147,6 +173,7 @@ export const useChatStore = defineStore('chat', {
       this.draftStatus = null;
       this.canCancel = false;
       this.draftQuestion = '';
+      this.pausedTurn = null;
       savePointer(this.owner, null);
     },
   },

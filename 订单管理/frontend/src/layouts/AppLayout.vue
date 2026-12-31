@@ -5,13 +5,20 @@ import { NAvatar, NButton, NMenu } from 'naive-ui';
 import type { MenuOption } from 'naive-ui';
 import { auth, logoutWithServer } from '../stores/auth';
 import { useChatStore } from '../stores/chat';
+import { useMemoryStore } from '../stores/memory';
 import Icon from '../components/Icon.vue';
 const route = useRoute(), router = useRouter();
 const chat = useChatStore();
+const memoryStore = useMemoryStore();
 const mobileOpen = ref(false);
-// 退出登录清空 auth.user 时同步重置聊天缓存，同时配合下方 v-if="auth.user" 避免重建页面触发无权限请求。
+// 退出登录清空 auth.user 时同步重置聊天缓存与长期记忆缓存，同时配合下方 v-if="auth.user" 避免重建页面触发无权限请求。
 watch(() => auth.user, (user) => {
-  if (!user) chat.clear();
+  if (!user) {
+    chat.clear();
+    memoryStore.clear();
+  } else {
+    memoryStore.ensureUser(user);
+  }
 });
 // 更换身份时销毁整组缓存，避免复用上一位用户的聊天实例。
 const chatCacheKey = computed(() => JSON.stringify([

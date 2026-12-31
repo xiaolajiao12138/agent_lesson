@@ -182,6 +182,58 @@ class SavedChatMessage(BaseModel):
 
 
 DraftStatus = Literal["PENDING", "CONFIRMING", "CANCELLING", "RECOVERY_REQUIRED"]
+PauseViewStatus = Literal["PAUSING", "PAUSED", "CONTINUING", "RECOVERY_REQUIRED"]
+
+
+class PausedTurnView(BaseModel):
+    """返回给前端会话详情的已暂停回答状态视图（用于跨刷新、重开与重启恢复原回答卡片）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str
+    pause_version: int
+    status: PauseViewStatus
+    question: str
+    partial_text: str = ""
+    can_continue: bool = True
+    can_stop: bool = True
+
+
+class AgentPauseControlInput(BaseModel):
+    """用户主动请求暂停或停止本轮回答的控制通道入参。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
+    ]
+    request_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
+    ]
+
+
+class AgentContinueInput(BaseModel):
+    """用户点击“继续回答”从暂停断点恢复执行的流式接口入参（携带 pause_version 防并发重放）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
+    ]
+    request_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
+    ]
+    pause_version: int = Field(ge=1, description="当前已暂停快照的版本号")
+
+
+class AgentControlResult(BaseModel):
+    """暂停或停止控制通道的同步回执响应。"""
+
+    status: Literal["pausing", "paused", "stopped", "already_finished"]
+    conversation_id: str
+    request_id: str
+    pause_version: int = 1
+    partial_text: str = ""
 
 
 class PendingTicketDraft(BaseModel):
@@ -224,6 +276,7 @@ class ConversationDetail(ConversationSummary):
     pending_draft: PendingTicketDraft | None = None
     draft_status: DraftStatus | None = None
     can_cancel: bool = False
+    paused_turn: PausedTurnView | None = None
 
 
 class DashorderArgs(BaseModel):
@@ -253,6 +306,13 @@ class DashorderArgs(BaseModel):
         ),
         examples=["NO-001", "order-id-001"],
     )
+    status: Literal["pending_payment", "paid", "shipped", "completed", "cancelled"] | None = Field(
+        default=None,
+        description=(
+            "可选订单状态过滤（待付款=pending_payment，待发货=paid，已发货=shipped，"
+            "已完成=completed，已取消=cancelled）；查询全部订单或按用户默认偏好查询时传 null。"
+        ),
+    )
 
 
 class DashaapproveArgs(BaseModel):
@@ -274,6 +334,13 @@ class DashaapproveArgs(BaseModel):
             "未提供具体工单时传 null，查询当前登录用户的工单；不要猜测工单编号。"
         ),
         examples=["TKT-001", "ticket-id-001"],
+    )
+    status: Literal["pending_review", "approved", "rejected"] | None = Field(
+        default=None,
+        description=(
+            "可选工单状态过滤（待审批=pending_review，已通过=approved，已驳回=rejected）；"
+            "未明确指定时传 null。"
+        ),
     )
 
 
@@ -437,7 +504,7 @@ class PrepareAfterSalesArgs(BaseModel):
 
 
 class AgentGraphState(TypedDict, total=False):
-    """流式问答与断点恢复 LangGraph 状态图（纯 JSON 可序列化）。"""
+    """流式问答、短期/长期记忆与断点恢复 LangGraph 状态图（纯 JSON 可序列化）。"""
 
     rounds: int
     request_id: str
@@ -448,3 +515,19 @@ class AgentGraphState(TypedDict, total=False):
     pending_draft: dict | None
     result: AgentResult | None
     disconnected: bool
+    # ---- 第五阶段：记忆与上下文工程运行态字段 ----
+    memory_enabled: bool
+    active_memories: list[dict]
+    turn_directives: dict
+    summary_data: dict | None
+    summary_last_message_id: int
+    recent_turn_units: list[list[dict]]
+    in_flight_messages: list[dict]
+    prepared_messages: list[dict]
+    context_budget: dict
+    # ---- 用户主动暂停/继续/停止运行态字段 ----
+    history_loaded: bool
+    user_paused: bool
+    user_stopped: bool
+    partial_text: str
+    pause_version: int

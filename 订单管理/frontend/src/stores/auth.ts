@@ -2,6 +2,7 @@
 import { reactive } from 'vue';
 import { api } from '../api';
 import { useChatStore } from './chat';
+import { useMemoryStore } from './memory';
 import { pinia } from './pinia';
 import { clearToken, getToken, setRefreshToken, setToken, removeLegacyPreviewData } from '../utils/token';
 import type { LoginInput, User } from '../types';
@@ -26,7 +27,7 @@ export async function ensureProfile() {
     localStorage.setItem(key, JSON.stringify(auth.user));
   }
 }
-export function logout() { useChatStore(pinia).clear(); clearToken(); auth.user = null; auth.validated = false; localStorage.removeItem(key); }
+export function logout() { useChatStore(pinia).clear(); useMemoryStore(pinia).clear(); clearToken(); auth.user = null; auth.validated = false; localStorage.removeItem(key); }
 export async function logoutWithServer() {
   try {
     if (getToken()) await api.logout();

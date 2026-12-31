@@ -4,6 +4,46 @@
  */
 
 export interface paths {
+    "/api/agent/answer/continue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agentanswer Continue
+         * @description 用户点击“继续回答”从已确认暂停断点恢复生成的流式接口（SSE）。
+         */
+        post: operations["agentanswer_continue_api_agent_answer_continue_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/answer/pause": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agentanswer Pause
+         * @description 用户主动暂停当前回答的独立控制通道接口（区分 pausing 已受理与 paused 已落盘，不直接 abort 原 SSE）。
+         */
+        post: operations["agentanswer_pause_api_agent_answer_pause_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agent/answer/resume": {
         parameters: {
             query?: never;
@@ -18,6 +58,26 @@ export interface paths {
          * @description 人工确认或取消售后工单草稿的断点恢复流式接口（SSE）。
          */
         post: operations["agentanswer_resume_api_agent_answer_resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent/answer/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agentanswer Stop
+         * @description 用户主动停止运行中或已暂停的回答（保留已有文字标记已停止，释放资源并禁止旧恢复请求）。
+         */
+        post: operations["agentanswer_stop_api_agent_answer_stop_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -336,6 +396,78 @@ export interface paths {
         patch: operations["patch_knowledge_status_api_knowledge__doc_id__status_patch"];
         trace?: never;
     };
+    "/api/memories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Memories
+         * @description 查看当前登录用户的长期记忆开关状态与已保存记忆列表。
+         */
+        get: operations["get_my_memories_api_memories_get"];
+        put?: never;
+        /**
+         * Create My Memory
+         * @description 手动新增（或对相同业务键幂等更新）当前登录用户的一条长期偏好记忆。
+         */
+        post: operations["create_my_memory_api_memories_post"];
+        /**
+         * Clear All My Memories
+         * @description 清空当前登录用户的全部长期记忆（必须携带 `confirm=true` 二次确认）。
+         */
+        delete: operations["clear_all_my_memories_api_memories_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/memories/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update My Memory Settings
+         * @description 开启或关闭当前登录用户的长期记忆功能（关闭时保留已有记忆数据不删除）。
+         */
+        put: operations["update_my_memory_settings_api_memories_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/memories/{memory_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update My Memory
+         * @description 按 ID 与乐观锁版本号编辑当前登录用户的单条长期记忆。
+         */
+        put: operations["update_my_memory_api_memories__memory_id__put"];
+        post?: never;
+        /**
+         * Delete My Single Memory
+         * @description 按 ID 删除当前登录用户的单条长期记忆。
+         */
+        delete: operations["delete_my_single_memory_api_memories__memory_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/order/create": {
         parameters: {
             query?: never;
@@ -532,6 +664,46 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * AgentContinueInput
+         * @description 用户点击“继续回答”从暂停断点恢复执行的流式接口入参（携带 pause_version 防并发重放）。
+         */
+        AgentContinueInput: {
+            /** Conversation Id */
+            conversation_id: string;
+            /**
+             * Pause Version
+             * @description 当前已暂停快照的版本号
+             */
+            pause_version: number;
+            /** Request Id */
+            request_id: string;
+        };
+        /**
+         * AgentControlResult
+         * @description 暂停或停止控制通道的同步回执响应。
+         */
+        AgentControlResult: {
+            /** Conversation Id */
+            conversation_id: string;
+            /**
+             * Partial Text
+             * @default
+             */
+            partial_text: string;
+            /**
+             * Pause Version
+             * @default 1
+             */
+            pause_version: number;
+            /** Request Id */
+            request_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pausing" | "paused" | "stopped" | "already_finished";
+        };
+        /**
          * AgentInput
          * @description 智能体问答接口（同步问答与 SSE 流式问答）的请求入参模型。
          *
@@ -545,6 +717,16 @@ export interface components {
             history?: components["schemas"]["ChatMessage"][];
             /** Message */
             message: string;
+        };
+        /**
+         * AgentPauseControlInput
+         * @description 用户主动请求暂停或停止本轮回答的控制通道入参。
+         */
+        AgentPauseControlInput: {
+            /** Conversation Id */
+            conversation_id: string;
+            /** Request Id */
+            request_id: string;
         };
         /**
          * AgentResumeInput
@@ -562,6 +744,22 @@ export interface components {
             draft_id: string;
             /** Question */
             question?: string | null;
+        };
+        /** ApiResponse[AgentControlResult] */
+        ApiResponse_AgentControlResult_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["AgentControlResult"] | null;
+            /**
+             * Message
+             * @default 操作成功
+             */
+            message: string;
+            /** Request Id */
+            request_id?: string | null;
         };
         /** ApiResponse[ConversationDetail] */
         ApiResponse_ConversationDetail_: {
@@ -611,6 +809,54 @@ export interface components {
             /** Request Id */
             request_id?: string | null;
         };
+        /** ApiResponse[MemoryClearResult] */
+        ApiResponse_MemoryClearResult_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["MemoryClearResult"] | null;
+            /**
+             * Message
+             * @default 操作成功
+             */
+            message: string;
+            /** Request Id */
+            request_id?: string | null;
+        };
+        /** ApiResponse[MemoryOverviewResult] */
+        ApiResponse_MemoryOverviewResult_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["MemoryOverviewResult"] | null;
+            /**
+             * Message
+             * @default 操作成功
+             */
+            message: string;
+            /** Request Id */
+            request_id?: string | null;
+        };
+        /** ApiResponse[MemorySettingResult] */
+        ApiResponse_MemorySettingResult_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["MemorySettingResult"] | null;
+            /**
+             * Message
+             * @default 操作成功
+             */
+            message: string;
+            /** Request Id */
+            request_id?: string | null;
+        };
         /** ApiResponse[NoneType] */
         ApiResponse_NoneType_: {
             /**
@@ -652,6 +898,22 @@ export interface components {
              */
             code: number;
             data?: components["schemas"]["agentticketsResult"] | null;
+            /**
+             * Message
+             * @default 操作成功
+             */
+            message: string;
+            /** Request Id */
+            request_id?: string | null;
+        };
+        /** ApiResponse[UserMemoryItem] */
+        ApiResponse_UserMemoryItem_: {
+            /**
+             * Code
+             * @default 200
+             */
+            code: number;
+            data?: components["schemas"]["UserMemoryItem"] | null;
             /**
              * Message
              * @default 操作成功
@@ -828,6 +1090,7 @@ export interface components {
             id: string;
             /** Messages */
             messages: components["schemas"]["SavedChatMessage"][];
+            paused_turn?: components["schemas"]["PausedTurnView"] | null;
             pending_draft?: components["schemas"]["PendingTicketDraft"] | null;
             /** Title */
             title: string;
@@ -1004,6 +1267,77 @@ export interface components {
             user: components["schemas"]["UserView"];
         };
         /**
+         * MemoryClearResult
+         * @description 清空全部长期记忆的响应。
+         */
+        MemoryClearResult: {
+            /** Deleted Count */
+            deleted_count: number;
+        };
+        /**
+         * MemoryCreateInput
+         * @description 前端记忆管理中心新增（或按同业务键幂等保存）单条长期记忆的入参。
+         */
+        MemoryCreateInput: {
+            /**
+             * Memory Key
+             * @enum {string}
+             */
+            memory_key: "order_default_status" | "ticket_default_status" | "response_style" | "display_format" | "order_sort" | "order_time_range";
+            /** Memory Type */
+            memory_type?: ("order_query_preference" | "ticket_query_preference" | "response_style" | "display_format" | "sort_preference" | "common_filter") | null;
+            /** Memory Value */
+            memory_value: {
+                [key: string]: unknown;
+            };
+        };
+        /**
+         * MemoryOverviewResult
+         * @description 记忆管理中心首页聚合响应（开关状态 + 已保存记忆列表）。
+         */
+        MemoryOverviewResult: {
+            /** Items */
+            items: components["schemas"]["UserMemoryItem"][];
+            /** Memory Enabled */
+            memory_enabled: boolean;
+        };
+        /**
+         * MemorySettingInput
+         * @description 更新用户长期记忆功能开启/关闭状态的入参。
+         */
+        MemorySettingInput: {
+            /** Memory Enabled */
+            memory_enabled: boolean;
+        };
+        /**
+         * MemorySettingResult
+         * @description 用户长期记忆开关更新响应。
+         */
+        MemorySettingResult: {
+            /** Memory Enabled */
+            memory_enabled: boolean;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+        };
+        /**
+         * MemoryUpdateInput
+         * @description 前端记忆管理中心编辑已有长期记忆的入参（携带 version 乐观锁防并发覆盖）。
+         */
+        MemoryUpdateInput: {
+            /** Memory Value */
+            memory_value: {
+                [key: string]: unknown;
+            };
+            /**
+             * Version
+             * @description 当前记忆版本号（乐观锁校验）
+             */
+            version: number;
+        };
+        /**
          * OrderInput
          * @description 订单查询/提交通用入参模型。
          *
@@ -1087,6 +1421,38 @@ export interface components {
             status: string;
         };
         /**
+         * PausedTurnView
+         * @description 返回给前端会话详情的已暂停回答状态视图（用于跨刷新、重开与重启恢复原回答卡片）。
+         */
+        PausedTurnView: {
+            /**
+             * Can Continue
+             * @default true
+             */
+            can_continue: boolean;
+            /**
+             * Can Stop
+             * @default true
+             */
+            can_stop: boolean;
+            /**
+             * Partial Text
+             * @default
+             */
+            partial_text: string;
+            /** Pause Version */
+            pause_version: number;
+            /** Question */
+            question: string;
+            /** Request Id */
+            request_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "PAUSING" | "PAUSED" | "CONTINUING" | "RECOVERY_REQUIRED";
+        };
+        /**
          * PendingTicketDraft
          * @description 返回给前端与回复确认卡片的售后工单草稿（不暴漏内部锁与幂等键）
          */
@@ -1163,6 +1529,53 @@ export interface components {
             created_at: string;
             /** Note */
             note: string;
+        };
+        /**
+         * UserMemoryItem
+         * @description 单条长期记忆对外响应视图。
+         */
+        UserMemoryItem: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Display Text */
+            display_text: string;
+            /** Id */
+            id: string;
+            /**
+             * Memory Key
+             * @enum {string}
+             */
+            memory_key: "order_default_status" | "ticket_default_status" | "response_style" | "display_format" | "order_sort" | "order_time_range";
+            /**
+             * Memory Type
+             * @enum {string}
+             */
+            memory_type: "order_query_preference" | "ticket_query_preference" | "response_style" | "display_format" | "sort_preference" | "common_filter";
+            /** Memory Type Label */
+            memory_type_label: string;
+            /** Memory Value */
+            memory_value: {
+                [key: string]: unknown;
+            };
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "user_message" | "manual";
+            /** Source Conversation Id */
+            source_conversation_id?: string | null;
+            /** Source Label */
+            source_label: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
         };
         /**
          * UserView
@@ -1295,6 +1708,76 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    agentanswer_continue_api_agent_answer_continue_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentContinueInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agentanswer_pause_api_agent_answer_pause_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentPauseControlInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_AgentControlResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     agentanswer_resume_api_agent_answer_resume_post: {
         parameters: {
             query?: never;
@@ -1317,6 +1800,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    agentanswer_stop_api_agent_answer_stop_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentPauseControlInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_AgentControlResult_"];
                 };
             };
             /** @description Validation Error */
@@ -1755,6 +2273,211 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_KnowledgeDocResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_my_memories_api_memories_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_MemoryOverviewResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_my_memory_api_memories_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryCreateInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_UserMemoryItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    clear_all_my_memories_api_memories_delete: {
+        parameters: {
+            query?: {
+                /** @description 必须显式传入 confirm=true 二次确认后才允许清空全部记忆 */
+                confirm?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_MemoryClearResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_my_memory_settings_api_memories_settings_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemorySettingInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_MemorySettingResult_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_my_memory_api_memories__memory_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                memory_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryUpdateInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_UserMemoryItem_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_my_single_memory_api_memories__memory_id__delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                memory_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NoneType_"];
                 };
             };
             /** @description Validation Error */

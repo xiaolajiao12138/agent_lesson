@@ -21,6 +21,7 @@ from fastapi import APIRouter
 
 from .routes.agent import agent_router, ticket_router
 from .routes.auth import auth_router
+from .routes.memory import memory_router
 from .routes.order import order_router
 from .routes.uploadfile import upload_file_router
 
@@ -33,7 +34,14 @@ router = APIRouter()
 # - 类似做法：也可以逐行写多个 router.include_router(...)（如下方被注释掉的写法），
 #   或者按模块追加统一前缀/全局依赖（例如 include_router(..., dependencies=[...])）。
 # - 为什么用元组循环：元组不可变、写法紧凑，一眼就能看全当前已启用的全部业务路由清单。
-for sub_route in (agent_router, ticket_router, auth_router, order_router, upload_file_router):
+for sub_route in (
+    agent_router,
+    ticket_router,
+    auth_router,
+    order_router,
+    upload_file_router,
+    memory_router,
+):
     router.include_router(sub_route)
 # router.include_router(agent_router)
 # router.include_router(ticket_router)

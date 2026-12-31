@@ -51,15 +51,17 @@ from uuid import uuid4
 from anyio import CancelScope
 from fastapi import Request
 from langgraph.graph import END, START, StateGraph
+from langgraph.store.base import BaseStore
 from langgraph.types import Command, StreamWriter, interrupt
 from openai import OpenAIError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from .agent_trace import AgentTrace
+from ..core.config import Settings
 from ..models.conversation import ConversationTicketDraft
 from ..models.user import User
 from ..schemas.agent import (
+    AgentContinueInput,
     AgentGraphState,
     AgentInput,
     AgentResult,
@@ -70,23 +72,53 @@ from ..schemas.agent import (
 )
 from .agent import (
     MAX_AGENT_TURNS,
+    MEMORY_TOOL_NAMES,
     ORDER_TOOL,
     STREAM_FORMAT_RULE,
     STREAM_SYSTEM_PROMPT,
     approve_tickets,
+    execute_memory_tool,
     execute_order_tool,
     find_owned_order,
     lookup_orders,
+)
+from .agent_trace import AgentTrace
+from .context_manager import (
+    ContextBudgetExceededError,
+    build_budgeted_model_messages,
+    resolve_after_sales_order_in_context,
+)
+from .conversation_summary import (
+    maybe_summarize_conversation_history,
+    sanitize_paired_messages,
 )
 from .conversations import (
     ChatTurn,
     append_message,
     complete_turn,
     fail_turn,
+    finalize_stopped_turn_in_db,
+    pause_answer_turn,
     pause_turn,
+    release_continue_lock_on_error,
     release_resume_lock,
 )
 from .json_stream import StreamAnswerParser
+from .memory import (
+    format_memories_for_prompt,
+    is_user_memory_enabled,
+    list_user_memories,
+    upsert_user_memory,
+    user_memory_namespace,
+)
+from .memory_extraction import analyze_user_directives, extract_memories_from_user_message
+from .run_control import (
+    ActiveRunController,
+    RunControlInterrupted,
+    await_with_control,
+    register_run_controller,
+    unregister_run_controller,
+)
 from .tickets import create_ticket
 
 
@@ -201,15 +233,29 @@ def is_order_ticket(message: str, messages: list[dict]):
     return None
 
 
-def route_after_model(state: AgentGraphState) -> Literal["tools", "__end__"]:
-    """模型节点执行后的条件边路由：决定进入工具节点还是直接结束状态图。
+def _resolve_runtime_settings(request: Request) -> Settings:
+    """兼容真实 `Settings` 实例与轻量单元测试中的 `SimpleNamespace` Mock 配置对象。"""
+    raw = getattr(getattr(request, "app", None), "state", None)
+    cfg = getattr(raw, "settings", None)
+    if isinstance(cfg, Settings):
+        return cfg
+    return Settings(openai_model=getattr(cfg, "openai_model", "qwen-plus"))
 
-    - 若客户端已断线（`disconnected=True`）或本轮未请求调用工具（`tool_calls` 为空），路由至 `END`；
-    - 若已完成第 `MAX_AGENT_TURNS` 轮模型推理仍继续请求调工具，直接路由至 `END` 交由外层触发超轮数熔断，
-      避免额外执行一次无意义的工具查询；
-    - 其余情况路由至 `"tools"` 节点执行工具。
-    """
-    if state.get("disconnected"):
+
+def route_after_context(
+    state: AgentGraphState,
+) -> Literal["model", "pause_checkpoint", "__end__"]:
+    """上下文构建节点后的条件路由：断线或停止直接终止；收到暂停信号则进入安全暂停点。"""
+    if state.get("disconnected") or state.get("user_stopped"):
+        return END
+    if state.get("user_paused"):
+        return "pause_checkpoint"
+    return "model"
+
+
+def route_after_model(state: AgentGraphState) -> Literal["tools", "__end__"]:
+    """模型节点执行后的条件边路由（无暂停节点兼容模式）：决定进入工具节点还是直接结束状态图。"""
+    if state.get("disconnected") or state.get("user_stopped"):
         return END
     if not state.get("tool_calls"):
         return END
@@ -218,38 +264,115 @@ def route_after_model(state: AgentGraphState) -> Literal["tools", "__end__"]:
     return "tools"
 
 
+def route_after_model_with_pause(
+    state: AgentGraphState,
+) -> Literal["tools", "pause_checkpoint", "__end__"]:
+    """模型节点执行后的条件边路由（支持用户主动暂停）：收到暂停进入 `pause_checkpoint` 持久化检查点。"""
+    if state.get("disconnected") or state.get("user_stopped"):
+        return END
+    if state.get("user_paused"):
+        return "pause_checkpoint"
+    if not state.get("tool_calls"):
+        return END
+    if state.get("rounds", 0) >= MAX_AGENT_TURNS:
+        return END
+    return "tools"
+
+
 def route_after_tools(state: AgentGraphState) -> Literal["model", "confirm_ticket", "__end__"]:
-    """工具节点执行后的条件边路由：断线提前结束；生成了售后草稿则进入人工确认节点；否则回到模型节点。"""
-    if state.get("disconnected"):
+    """工具节点执行后的条件边路由（无独立上下文节点模式）：断线结束；售后草稿进人工确认；否则回模型。"""
+    if state.get("disconnected") or state.get("user_stopped"):
         return END
     if state.get("pending_draft"):
         return "confirm_ticket"
     return "model"
 
 
-def build_agent_graph(model_node, tool_node, confirm_ticket_node=None, checkpointer=None):
-    """构建并编译 `START -> model ↔ tools -> (confirm_ticket) -> END` 的多轮状态图。"""
+def route_after_tools_with_context(
+    state: AgentGraphState,
+) -> Literal["build_context", "confirm_ticket", "pause_checkpoint", "__end__"]:
+    """工具节点执行后的条件边路由（完整五阶段模式）：售后草稿优先展示真实确认卡片；用户暂停进入安全断点；否则回 `build_context` 重算预算。"""
+    if state.get("disconnected") or state.get("user_stopped"):
+        return END
+    if state.get("pending_draft"):
+        return "confirm_ticket"
+    if state.get("user_paused"):
+        return "pause_checkpoint"
+    return "build_context"
+
+
+def build_agent_graph(
+    model_node,
+    tool_node,
+    confirm_ticket_node=None,
+    checkpointer=None,
+    *,
+    load_memory_node=None,
+    build_context_node=None,
+    pause_checkpoint_node=None,
+    store: BaseStore | None = None,
+):
+    """构建并编译支持记忆加载、Token 预算上下文构建、工具循环、用户暂停继续与 HITL 售后确认的 LangGraph 状态图。"""
     builder = StateGraph(AgentGraphState)
     builder.add_node("model", model_node)
     builder.add_node("tools", tool_node)
+
+    use_memory_pipeline = load_memory_node is not None and build_context_node is not None
+    if pause_checkpoint_node is not None:
+        builder.add_node("pause_checkpoint", pause_checkpoint_node)
+        builder.add_edge(
+            "pause_checkpoint", "load_memory" if use_memory_pipeline else "model"
+        )
+
+    if use_memory_pipeline:
+        builder.add_node("load_memory", load_memory_node)
+        builder.add_node("build_context", build_context_node)
+        builder.add_edge(START, "load_memory")
+        builder.add_edge("load_memory", "build_context")
+        ctx_map: dict = {"model": "model", END: END}
+        if pause_checkpoint_node is not None:
+            ctx_map["pause_checkpoint"] = "pause_checkpoint"
+        builder.add_conditional_edges(
+            "build_context",
+            route_after_context,
+            ctx_map,
+        )
+        next_after_tool_key = "build_context"
+        after_tools_fn = route_after_tools_with_context
+    else:
+        builder.add_edge(START, "model")
+        next_after_tool_key = "model"
+        after_tools_fn = route_after_tools
+
+    tools_mapping: dict = {next_after_tool_key: next_after_tool_key, END: END}
     if confirm_ticket_node is not None:
         builder.add_node("confirm_ticket", confirm_ticket_node)
         builder.add_edge("confirm_ticket", END)
-        tools_mapping = {"model": "model", "confirm_ticket": "confirm_ticket", END: END}
+        tools_mapping["confirm_ticket"] = "confirm_ticket"
+    if pause_checkpoint_node is not None and use_memory_pipeline:
+        tools_mapping["pause_checkpoint"] = "pause_checkpoint"
+
+    model_mapping: dict = {"tools": "tools", END: END}
+    if pause_checkpoint_node is not None:
+        model_mapping["pause_checkpoint"] = "pause_checkpoint"
+        builder.add_conditional_edges(
+            "model",
+            route_after_model_with_pause,
+            model_mapping,
+        )
     else:
-        tools_mapping = {"model": "model", END: END}
-    builder.add_edge(START, "model")
-    builder.add_conditional_edges(
-        "model",
-        route_after_model,
-        {"tools": "tools", END: END},
-    )
+        builder.add_conditional_edges(
+            "model",
+            route_after_model,
+            model_mapping,
+        )
+
     builder.add_conditional_edges(
         "tools",
-        route_after_tools,
+        after_tools_fn,
         tools_mapping,
     )
-    return builder.compile(checkpointer=checkpointer)
+    return builder.compile(checkpointer=checkpointer, store=store)
 
 
 async def stream_agent_answer(
@@ -300,40 +423,51 @@ async def stream_agent_answer(
     # 用于拦截模型幻觉或提示词注入编造的 order_id；不校验会导致前端转人工关联到不存在或他人的订单。
     visible_ids: set[str] = _history_visible_order_ids(messages)
     ticket_query = _is_ticket_query(payload.message, messages)
+    # 备份追加 format_message 之前的历史消息（用于新会话携带客户端 history 或无 turn 测试模式）
+    base_history_before_format = list(messages[1:-1]) if len(messages) >= 2 else []
+    eff_settings = _resolve_runtime_settings(request)
     # partial_text：持续记录已经推给前端的增量正文文本。
     # 如果生成中途用户断连或上游报错，finally 块会把 partial_text 写入数据库，
     # 避免用户明明在屏幕上看到了半段回答、刷新页面后却凭空消失。
-    partial_text = ""
+    partial_text = turn.prior_partial_text if (turn is not None and turn.is_continuing) else ""
+    run_ctrl: ActiveRunController | None = None
     trace = AgentTrace(request, turn, "prepare_messages")
-    trace.fields["model"] = getattr(request.app.state.settings, "openai_model", None)
+    trace.fields["model"] = eff_settings.openai_model
     try:
-        # ---------------------------------------------------------------------
-        # 步骤 2：每轮动态注入格式重申指令，并第一时间下发会话元信息
-        # ---------------------------------------------------------------------
-        # 为什么每轮都追加一次 STREAM_FORMAT_RULE（system 消息）：
-        # - 多轮长对话后，用户历史里可能出现“只回复两个字”等干扰，容易冲淡开头的系统提示词；
-        # - 利用模型的近因偏置（Recency Bias）在队尾重申 JSON 协议，可大幅降低后期格式崩坏率。
-        format_message = {"role": "system", "content": STREAM_FORMAT_RULE}
-        messages.append(format_message)
+        is_continuing_run = bool(turn is not None and turn.is_continuing)
+        if not is_continuing_run:
+            # -----------------------------------------------------------------
+            # 步骤 2：每轮动态注入格式重申指令，并第一时间下发会话与本轮运行标识
+            # -----------------------------------------------------------------
+            format_message = {"role": "system", "content": STREAM_FORMAT_RULE}
+            messages.append(format_message)
+            if turn is not None:
+                trace.stage = "append_message"
+                await run_in_threadpool(append_message, session, turn, format_message)
+
         if turn is not None:
-            # 为什么同步 SQLAlchemy 操作必须包裹在 `run_in_threadpool` 中：
-            # - FastAPI 异步生成器运行在单线程 AsyncIO 事件循环上；
-            # - 直接调用同步 DB I/O 会卡死整个事件循环，导致高并发下其他用户的 SSE 推送全部停顿；
-            # - 放到线程池执行是“保留同步 ORM 生态 + 兼顾异步流式并发”最务实的工程折中方案。
-            trace.stage = "append_message"
-            await run_in_threadpool(append_message, session, turn, format_message)
-        if turn is not None:
-            # 开局立即把 conversation_id 和 title 推给前端：
-            # 即使后续模型报错或用户中途点停止，前端也已经持有会话 ID，可稳定展示历史与恢复上下文。
-            yield sse("conversation", {"id": turn.conversation_id, "title": turn.title})
+            run_ctrl = register_run_controller(
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                conversation_id=turn.conversation_id,
+                request_id=turn.request_id,
+                lock_id=turn.lock_id,
+                pause_version=turn.pause_version,
+            )
+            # 开局首帧立即向前端提供 conversation_id 与本轮 request_id，确保首字出现前即可点击暂停或停止
+            yield sse(
+                "conversation",
+                {
+                    "id": turn.conversation_id,
+                    "title": turn.title,
+                    "request_id": turn.request_id,
+                },
+            )
 
         # ---------------------------------------------------------------------
-        # 步骤 3：确定性规则短路（Deterministic Fast-Path）
+        # 步骤 3：确定性规则短路（仅在新提问首跑时触发）
         # ---------------------------------------------------------------------
-        # 为什么对明确的“转人工”快捷口令直接短路返回而不调用大模型：
-        # - 对比全部交给 LLM 决策：规则短路实现 0ms 模型等待、0 Token 消耗，且 100% 稳定触发 route="transfer"；
-        # - 即使大模型服务抖动或欠费，用户的“转人工”逃生通道依然可用。
-        if payload.message.strip().rstrip("。！!?？") in {
+        if not is_continuing_run and payload.message.strip().rstrip("。！!?？") in {
             "人工",
             "转人工",
             "人工客服",
@@ -353,39 +487,277 @@ async def stream_agent_answer(
         checkpointer = (
             getattr(request.app.state, "checkpointer", None) if turn is not None else None
         )
-        if checkpointer is not None and turn is not None:
-            # 新提问已通过 begin_turn 确认无未决草稿并持有排他锁，清理同线程历史终态快照避免旧状态串入
+        memory_store: BaseStore | None = getattr(request.app.state, "memory_store", None)
+        if checkpointer is not None and turn is not None and not is_continuing_run:
+            # 短期记忆与 Checkpointer 职责边界统一：
+            # 普通新提问已通过 begin_turn 确认无未决售后草稿也无已暂停任务，清理旧终态快照；
+            # 继续回答（is_continuing_run=True）则严禁清理，直接复用该线程暂停快照恢复执行！
             trace.stage = "checkpoint_reset"
             await checkpointer.adelete_thread(turn.conversation_id)
 
-        async def model_node(state: AgentGraphState, writer: StreamWriter) -> AgentGraphState:
-            """LangGraph 模型推理节点：发起流式请求、增量推送 `delta` 并聚合工具调用或终态答案。"""
-            nonlocal partial_text
-            rounds = state.get("rounds", 0) + 1
+        needs_reset_partial = bool(is_continuing_run and turn is not None and turn.prior_partial_text)
+
+        async def _reload_active_memories(
+            store_inst: BaseStore | None, enabled: bool
+        ) -> list[dict]:
+            if not enabled:
+                return []
+            ns = user_memory_namespace(current_user.tenant_id, current_user.id)
+            if store_inst is not None:
+                found = await store_inst.asearch(
+                    ns, limit=max(1, eff_settings.memory_max_items)
+                )
+                return [dict(item.value) for item in found]
+            rows = await run_in_threadpool(
+                list_user_memories,
+                session,
+                current_user,
+                None,
+                max(1, eff_settings.memory_max_items),
+            )
+            return [r.model_dump(mode="json") for r in rows]
+
+        async def load_memory_node(
+            state: AgentGraphState, *, store: BaseStore | None = None
+        ) -> AgentGraphState:
+            """LangGraph 记忆与意图预处理节点：解析本轮覆盖指令、安全提取并读取最新跨会话长期记忆、必要时触发增量摘要。"""
+            if run_ctrl is not None and run_ctrl.stop_requested:
+                return {"user_stopped": True}
+            if run_ctrl is not None and run_ctrl.pause_requested:
+                return {"user_paused": True, "partial_text": partial_text}
+            if await request.is_disconnected():
+                return {"disconnected": True}
+
+            cur_msgs = list(state.get("messages") or messages)
+            existing_in_flight = list(state.get("in_flight_messages") or [])
+            skip_memory_extract = bool(is_continuing_run or existing_in_flight)
+            history_already_loaded = bool(state.get("history_loaded"))
+
+            directives_obj = analyze_user_directives(payload.message, cur_msgs[:-2])
+            directives_dict = {
+                "is_temporary": directives_obj.is_temporary,
+                "has_long_term_save_intent": directives_obj.has_long_term_save_intent,
+                "is_memory_delete_or_inspect": directives_obj.is_memory_delete_or_inspect,
+                "has_sensitive_info": directives_obj.has_sensitive_info,
+                "override_order_all": directives_obj.override_order_all,
+                "override_ticket_all": directives_obj.override_ticket_all,
+                "explicit_order_status": directives_obj.explicit_order_status,
+                "explicit_ticket_status": directives_obj.explicit_ticket_status,
+                "confirmed_clear_all": directives_obj.confirmed_clear_all,
+            }
+
+            trace.stage = "memory_load"
+            mem_enabled = False
+            try:
+                mem_enabled = await run_in_threadpool(
+                    is_user_memory_enabled, session, current_user, eff_settings
+                )
+            except Exception as exc:
+                trace.report("memory_setting_load_fallback", exc)
+                trace.reported = False
+
+            active_store = store or memory_store
+            # 仅在新提问首次进入时执行自动提取保存；暂停恢复继续时跳过提取，防止已删除的偏好被原问题二次重提取写入！
+            if mem_enabled and not skip_memory_extract:
+                trace.stage = "memory_extract"
+                try:
+                    extracted = extract_memories_from_user_message(payload.message)
+                    if extracted:
+                        trace.stage = "memory_save"
+                        ns = user_memory_namespace(current_user.tenant_id, current_user.id)
+                        conv_id = turn.conversation_id if turn is not None else None
+                        for mem_item in extracted:
+                            if active_store is not None:
+                                await active_store.aput(
+                                    ns,
+                                    mem_item["memory_key"],
+                                    {**mem_item, "source_conversation_id": conv_id},
+                                )
+                            else:
+                                await run_in_threadpool(
+                                    upsert_user_memory,
+                                    session,
+                                    current_user,
+                                    mem_item["memory_key"],
+                                    mem_item["memory_value"],
+                                    memory_type=mem_item["memory_type"],
+                                    source="user_message",
+                                    source_conversation_id=conv_id,
+                                )
+                except Exception as exc:
+                    trace.report("memory_save_fallback", exc)
+                    trace.reported = False
+
+            # 无论是新提问还是暂停后继续回答，都从实时数据库重读最新记忆开关与偏好版本，严禁重新注入暂停期间已删除的记忆
+            loaded_memories: list[dict] = []
+            if mem_enabled:
+                trace.stage = "memory_load"
+                try:
+                    loaded_memories = await _reload_active_memories(active_store, True)
+                except Exception as exc:
+                    trace.report("memory_load_fallback", exc)
+                    trace.reported = False
+
+            summary_data: dict | None = state.get("summary_data")
+            summary_last_id = int(state.get("summary_last_message_id") or 0)
+            recent_units_msgs: list[list[dict]] = list(state.get("recent_turn_units") or [])
+
+            if not history_already_loaded:
+                if turn is not None and turn.history_records:
+                    mem_prompt_preview = format_memories_for_prompt(
+                        loaded_memories, max_items=eff_settings.memory_max_items
+                    )
+                    (
+                        summary_data,
+                        summary_last_id,
+                        kept_units,
+                        did_summarize,
+                    ) = await maybe_summarize_conversation_history(
+                        session=session,
+                        current_user=current_user,
+                        conversation_id=turn.conversation_id,
+                        history_records=turn.history_records,
+                        system_prompt=STREAM_SYSTEM_PROMPT,
+                        format_rule=STREAM_FORMAT_RULE,
+                        user_message=payload.message,
+                        memory_prompt=mem_prompt_preview,
+                        tools_schema=None if ticket_query else ORDER_TOOL,  # type: ignore[arg-type]
+                        settings=eff_settings,
+                        llm_client=getattr(request.app.state, "llm_client", None),
+                        trace=trace,
+                        has_pending_draft=bool(state.get("pending_draft")),
+                    )
+                    recent_units_msgs = [u.messages for u in kept_units]
+                    if did_summarize:
+                        trace.fields["summarized"] = True
+                elif base_history_before_format:
+                    cleaned_client = sanitize_paired_messages(base_history_before_format)
+                    if cleaned_client:
+                        recent_units_msgs = [cleaned_client]
+
+            if run_ctrl is not None and run_ctrl.stop_requested:
+                return {"user_stopped": True}
+            if run_ctrl is not None and run_ctrl.pause_requested:
+                return {
+                    "history_loaded": True,
+                    "memory_enabled": mem_enabled,
+                    "active_memories": loaded_memories,
+                    "turn_directives": directives_dict,
+                    "summary_data": summary_data,
+                    "summary_last_message_id": summary_last_id,
+                    "recent_turn_units": recent_units_msgs,
+                    "in_flight_messages": existing_in_flight,
+                    "user_paused": True,
+                    "partial_text": partial_text,
+                }
+
+            return {
+                "history_loaded": True,
+                "memory_enabled": mem_enabled,
+                "active_memories": loaded_memories,
+                "turn_directives": directives_dict,
+                "summary_data": summary_data,
+                "summary_last_message_id": summary_last_id,
+                "recent_turn_units": recent_units_msgs,
+                "in_flight_messages": existing_in_flight,
+                "user_paused": False,
+                "user_stopped": False,
+            }
+
+        async def build_context_node(state: AgentGraphState) -> AgentGraphState:
+            """LangGraph 上下文预算与裁剪节点：每次调用大模型前统一核算 Token 预算并按 6 级优先级组装消息。"""
+            if run_ctrl is not None and run_ctrl.stop_requested:
+                return {"user_stopped": True}
+            if run_ctrl is not None and run_ctrl.pause_requested:
+                return {"user_paused": True, "partial_text": partial_text}
+            if await request.is_disconnected():
+                return {"disconnected": True}
+
             answering_tickets = state.get("answering_tickets", False)
-            cur_messages = list(state.get("messages") or messages)
+            tools_for_budget = None if answering_tickets else ORDER_TOOL
+
+            trace.stage = "token_estimate"
+            ctx = build_budgeted_model_messages(
+                system_prompt=STREAM_SYSTEM_PROMPT,
+                format_rule=STREAM_FORMAT_RULE,
+                current_user_message=payload.message,
+                recent_turn_units=list(state.get("recent_turn_units") or []),
+                in_flight_round_messages=list(state.get("in_flight_messages") or []),
+                active_memories=list(state.get("active_memories") or []),
+                memory_enabled=bool(state.get("memory_enabled", False)),
+                summary_data=state.get("summary_data"),
+                tools_schema=tools_for_budget,  # type: ignore[arg-type]
+                settings=eff_settings,
+            )
+            if ctx.budget_report.get("trim_count", 0) > 0:
+                trace.stage = "context_trim"
+            else:
+                trace.stage = "context_build"
+            trace.fields["tokens_before_trim"] = ctx.budget_report["tokens_before_trim"]
+            trace.fields["tokens_after_trim"] = ctx.budget_report["tokens_after_trim"]
+            trace.fields["trim_count"] = ctx.budget_report["trim_count"]
+            return {
+                "prepared_messages": ctx.messages,
+                "context_budget": ctx.budget_report,
+            }
+
+        async def model_node(state: AgentGraphState, writer: StreamWriter) -> AgentGraphState:
+            """LangGraph 模型推理节点：支持思考期/首字前与流式输出期即时响应暂停/停止控制信号，主动关闭上游连接。"""
+            nonlocal partial_text, needs_reset_partial
+            prev_rounds = int(state.get("rounds", 0))
+            rounds = prev_rounds + 1
+            answering_tickets = state.get("answering_tickets", False)
+            cur_messages = list(
+                state.get("prepared_messages") or state.get("messages") or messages
+            )
             cur_visible = set(state.get("visible_ids") or visible_ids)
             trace.fields.update(round=rounds, finish_reason=None, raw_chars=0, text_chars=0)
-            writer(sse("status", {"message": "正在处理你得问题"}))
+
+            if run_ctrl is not None and run_ctrl.stop_requested:
+                return {"user_stopped": True, "partial_text": partial_text}
+            if run_ctrl is not None and run_ctrl.pause_requested:
+                return {"rounds": prev_rounds, "user_paused": True, "partial_text": partial_text, "tool_calls": []}
+
+            if needs_reset_partial:
+                writer(sse("status", {"message": "正在重新生成本段回答"}))
+                writer(sse("reset_delta", {"message": "正在重新生成本段回答"}))
+                partial_text = ""
+                needs_reset_partial = False
+            else:
+                writer(sse("status", {"message": "正在处理你得问题"}))
+
             trace.stage = "model_request"
-            stream = await request.app.state.llm_client.chat.completions.create(
-                model=request.app.state.settings.openai_model,
-                messages=cur_messages,
-                **(
-                    {"response_format": {"type": "json_object"}}
-                    if answering_tickets
-                    else {"tools": ORDER_TOOL, "tool_choice": "auto"}
-                ),
-                stream=True,
-            )
             calls: dict[int, dict] = {}
             answer = StreamAnswerParser(cur_visible, answering_tickets or ticket_query)
             finish_reason = None
+            stream = None
             try:
+                stream = await await_with_control(
+                    request.app.state.llm_client.chat.completions.create(
+                        model=eff_settings.openai_model,
+                        messages=cur_messages,
+                        **(
+                            {"response_format": {"type": "json_object"}}
+                            if answering_tickets
+                            else {"tools": ORDER_TOOL, "tool_choice": "auto"}
+                        ),
+                        stream=True,
+                    ),
+                    run_ctrl,
+                )
                 trace.stage = "model_stream"
                 async with stream:
-                    async for chunk in stream:
+                    stream_iter = stream.__aiter__()
+                    while True:
+                        try:
+                            chunk = await await_with_control(stream_iter.__anext__(), run_ctrl)
+                        except StopAsyncIteration:
+                            break
                         if await request.is_disconnected():
+                            if run_ctrl is not None and run_ctrl.pause_requested:
+                                raise RunControlInterrupted("pause")
+                            if run_ctrl is not None and run_ctrl.stop_requested:
+                                raise RunControlInterrupted("stop")
                             return {"rounds": rounds, "disconnected": True}
                         if not chunk.choices:
                             continue
@@ -414,7 +786,7 @@ async def stream_agent_answer(
                                 trace.stage = "delta_delivery"
                                 delta_consumed.clear()
                                 writer(sse("delta", {"content": fragment}))
-                                await delta_consumed.wait()
+                                await await_with_control(delta_consumed.wait(), run_ctrl)
                         trace.stage = "model_stream"
                 if calls:
                     trace.stage = "tool_validation"
@@ -428,27 +800,55 @@ async def stream_agent_answer(
                     }
                 trace.stage = "answer_finish"
                 return {"rounds": rounds, "tool_calls": [], "result": answer.finish(finish_reason)}
+            except RunControlInterrupted as sig:
+                # 主动丢弃任何未完整收齐的半截 tool_calls 参数，async with stream 已自动关闭上游连接
+                if sig.action == "stop":
+                    return {"user_stopped": True, "partial_text": partial_text, "tool_calls": []}
+                return {
+                    "rounds": prev_rounds,
+                    "user_paused": True,
+                    "partial_text": partial_text,
+                    "tool_calls": [],
+                }
             finally:
                 trace.fields.update(raw_chars=len(answer.raw_output), text_chars=len(answer.text))
 
-        async def tool_node(state: AgentGraphState, writer: StreamWriter) -> AgentGraphState:
-            """LangGraph 工具执行节点：执行只读工具，或在进入暂停节点前校验本人订单归属并固化售后草稿。"""
+        async def tool_node(
+            state: AgentGraphState,
+            writer: StreamWriter,
+            *,
+            store: BaseStore | None = None,
+        ) -> AgentGraphState:
+            """LangGraph 工具执行节点：在不可中断工具的安全边界检查暂停/停止信号，严格保证已落盘工具配对完整性。"""
             trace.stage = "tool_node"
+            if run_ctrl is not None and run_ctrl.stop_requested:
+                return {"user_stopped": True, "tool_calls": []}
+            if run_ctrl is not None and run_ctrl.pause_requested:
+                prev_r = max(0, int(state.get("rounds", 1)) - 1)
+                return {
+                    "rounds": prev_r,
+                    "user_paused": True,
+                    "partial_text": partial_text,
+                    "tool_calls": [],
+                }
             if await request.is_disconnected():
                 return {"disconnected": True}
             tool_calls = state.get("tool_calls", [])
             answering_tickets = state.get("answering_tickets", False)
             cur_messages = list(state.get("messages") or messages)
+            in_flight = list(state.get("in_flight_messages") or [])
             cur_visible = set(state.get("visible_ids") or visible_ids)
+            mem_enabled = bool(state.get("memory_enabled", False))
+            cur_active_memories = list(state.get("active_memories") or [])
+            turn_directives = dict(state.get("turn_directives") or {})
             prepared_draft: dict | None = None
 
-            assistant_call_msg = {"role": "assistant", "tool_calls": tool_calls}
-            cur_messages.append(assistant_call_msg)
-            if turn is not None:
-                trace.stage = "append_message"
-                await run_in_threadpool(append_message, session, turn, assistant_call_msg)
+            executed_calls: list[dict] = []
+            executed_tool_msgs: list[dict] = []
 
             for call in tool_calls:
+                if run_ctrl is not None and (run_ctrl.stop_requested or run_ctrl.pause_requested):
+                    break
                 if await request.is_disconnected():
                     return {"disconnected": True}
                 tool_name = call["function"]["name"]
@@ -463,12 +863,10 @@ async def stream_agent_answer(
                         obs = json.dumps(
                             {"error": "单次仅支持确认一份售后申请草稿"}, ensure_ascii=False
                         )
-                        cur_messages.append(
+                        executed_calls.append(call)
+                        executed_tool_msgs.append(
                             {"role": "tool", "tool_call_id": call["id"], "content": obs}
                         )
-                        if turn is not None:
-                            trace.stage = "append_message"
-                            await run_in_threadpool(append_message, session, turn, cur_messages[-1])
                         continue
                     try:
                         args = PrepareAfterSalesArgs.model_validate_json(
@@ -476,34 +874,39 @@ async def stream_agent_answer(
                         )
                     except ValueError:
                         obs = json.dumps({"error": "售后申请草稿参数无效"}, ensure_ascii=False)
-                        cur_messages.append(
+                        executed_calls.append(call)
+                        executed_tool_msgs.append(
                             {"role": "tool", "tool_call_id": call["id"], "content": obs}
                         )
-                        if turn is not None:
-                            trace.stage = "append_message"
-                            await run_in_threadpool(append_message, session, turn, cur_messages[-1])
                         continue
 
                     writer(sse("status", {"message": "正在核实订单并生成售后草稿"}))
                     trace.stage = "order_check"
-                    order_row = await run_in_threadpool(
-                        find_owned_order, session, current_user, args.order_ref
+                    probe_msgs = [*cur_messages, {"role": "assistant", "tool_calls": [call]}]
+                    order_row, clarify_err = await run_in_threadpool(
+                        resolve_after_sales_order_in_context,
+                        session,
+                        current_user,
+                        args.order_ref,
+                        payload.message,
+                        probe_msgs,
+                        find_owned_order,
                     )
                     if order_row is None:
                         obs = json.dumps(
-                            {"error": "订单不存在或无权访问，请先与用户核实正确的本人订单号"},
+                            clarify_err
+                            or {"error": "订单不存在或无权访问，请先与用户核实正确的本人订单号"},
                             ensure_ascii=False,
                         )
-                        cur_messages.append(
+                        executed_calls.append(call)
+                        executed_tool_msgs.append(
                             {"role": "tool", "tool_call_id": call["id"], "content": obs}
                         )
-                        if turn is not None:
-                            trace.stage = "append_message"
-                            await run_in_threadpool(append_message, session, turn, cur_messages[-1])
                         continue
 
                     cur_visible.add(order_row.id)
                     draft_id = uuid4().hex
+                    executed_calls.append(call)
                     prepared_draft = {
                         "draft_id": draft_id,
                         "request_id": state.get("request_id") or (turn.request_id if turn else ""),
@@ -513,6 +916,54 @@ async def stream_agent_answer(
                         "tool_call_id": call["id"],
                         "idempotency_key": f"hitl-{draft_id}",
                     }
+                    break
+
+                if tool_name in MEMORY_TOOL_NAMES:
+                    writer(
+                        sse(
+                            "status",
+                            {
+                                "message": {
+                                    "save_user_memory": "正在保存你的偏好记忆",
+                                    "search_user_memories": "正在查询你的长期记忆",
+                                    "update_user_memory": "正在更新你的偏好记忆",
+                                    "delete_user_memory": "正在管理你的长期记忆",
+                                }.get(tool_name, "正在处理记忆")
+                            },
+                        )
+                    )
+                    trace.stage = {
+                        "save_user_memory": "memory_save",
+                        "search_user_memories": "memory_load",
+                        "update_user_memory": "memory_update",
+                        "delete_user_memory": "memory_delete",
+                    }.get(tool_name, "memory_save")
+                    try:
+                        observation = await run_in_threadpool(
+                            execute_memory_tool,
+                            tool_name,
+                            call["function"]["arguments"],
+                            session,
+                            current_user,
+                            user_message=payload.message,
+                            conversation_id=turn.conversation_id if turn is not None else None,
+                            memory_enabled=mem_enabled,
+                            turn_directives=turn_directives,
+                        )
+                        if mem_enabled and tool_name != "search_user_memories":
+                            cur_active_memories = await _reload_active_memories(
+                                store or memory_store, True
+                            )
+                    except Exception as exc:
+                        trace.report("memory_tool_fallback", exc)
+                        trace.reported = False
+                        observation = json.dumps(
+                            {"error": "记忆服务暂时不可用，已跳过记忆操作"}, ensure_ascii=False
+                        )
+                    executed_calls.append(call)
+                    executed_tool_msgs.append(
+                        {"role": "tool", "tool_call_id": call["id"], "content": observation}
+                    )
                     continue
 
                 writer(
@@ -536,7 +987,9 @@ async def stream_agent_answer(
                     call["function"]["arguments"],
                     session,
                     current_user,
-                    request.app.state.settings,
+                    eff_settings,
+                    active_memories=cur_active_memories if mem_enabled else None,
+                    turn_directives=turn_directives,
                 )
                 cur_visible.update(ids)
                 tool_result = json.loads(observation)
@@ -544,23 +997,69 @@ async def stream_agent_answer(
                     answering_tickets = True
                 if tool_name == "search_ticket_summaryArgs" and "total_count" in tool_result:
                     answering_tickets = True
-                cur_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": observation,
-                    }
+                executed_calls.append(call)
+                executed_tool_msgs.append(
+                    {"role": "tool", "tool_call_id": call["id"], "content": observation}
                 )
+
+            if executed_calls:
+                assistant_call_msg = {"role": "assistant", "tool_calls": executed_calls}
+                cur_messages.append(assistant_call_msg)
+                in_flight.append(assistant_call_msg)
                 if turn is not None:
                     trace.stage = "append_message"
-                    await run_in_threadpool(append_message, session, turn, cur_messages[-1])
+                    await run_in_threadpool(append_message, session, turn, assistant_call_msg)
+                for t_msg in executed_tool_msgs:
+                    cur_messages.append(t_msg)
+                    in_flight.append(t_msg)
+                    if turn is not None:
+                        trace.stage = "append_message"
+                        await run_in_threadpool(append_message, session, turn, t_msg)
 
+            paused_at_boundary = bool(
+                prepared_draft is None
+                and run_ctrl is not None
+                and run_ctrl.pause_requested
+                and not run_ctrl.stop_requested
+            )
+            stopped_at_boundary = bool(
+                prepared_draft is None and run_ctrl is not None and run_ctrl.stop_requested
+            )
+            next_rounds = (
+                int(state.get("rounds", 1))
+                if executed_calls
+                else max(0, int(state.get("rounds", 1)) - 1)
+            )
             return {
+                "rounds": next_rounds,
                 "messages": cur_messages,
+                "in_flight_messages": in_flight,
+                "active_memories": cur_active_memories,
                 "visible_ids": sorted(cur_visible),
                 "tool_calls": [],
                 "answering_tickets": answering_tickets,
                 "pending_draft": prepared_draft,
+                "user_paused": paused_at_boundary,
+                "user_stopped": stopped_at_boundary,
+                "partial_text": partial_text,
+            }
+
+        async def pause_checkpoint_node(state: AgentGraphState) -> AgentGraphState:
+            """用户主动暂停安全检查点节点：调用 LangGraph `interrupt()` 持久化已完成步骤与上下文，与售后 `confirm_ticket` 彻底隔离。"""
+            trace.stage = "user_pause_checkpoint"
+            resume_signal = interrupt(
+                {
+                    "kind": "user_pause",
+                    "request_id": state.get("request_id") or (turn.request_id if turn else ""),
+                    "partial_text": state.get("partial_text") or partial_text,
+                    "rounds": int(state.get("rounds") or 0),
+                }
+            )
+            if not isinstance(resume_signal, dict) or resume_signal.get("action") != "continue":
+                raise ValueError("无效的继续回答恢复指令")
+            return {
+                "user_paused": False,
+                "user_stopped": False,
             }
 
         async def confirm_ticket_node(
@@ -666,29 +1165,46 @@ async def stream_agent_answer(
             tool_node,
             confirm_ticket_node=confirm_ticket_node,
             checkpointer=checkpointer,
+            load_memory_node=load_memory_node,
+            build_context_node=build_context_node,
+            pause_checkpoint_node=pause_checkpoint_node,
+            store=memory_store,
         )
-        graph_config: dict = {"recursion_limit": MAX_AGENT_TURNS * 2 + 4}
+        graph_config: dict = {"recursion_limit": MAX_AGENT_TURNS * 4 + 12}
         if checkpointer is not None and turn is not None:
             graph_config["configurable"] = {"thread_id": turn.conversation_id}
 
-        initial_state: AgentGraphState = {
-            "rounds": 0,
-            "request_id": turn.request_id if turn is not None else "",
-            "messages": list(messages),
-            "visible_ids": sorted(visible_ids),
-            "tool_calls": [],
-            "answering_tickets": False,
-            "pending_draft": None,
-            "result": None,
-            "disconnected": False,
-        }
+        graph_input: AgentGraphState | Command
+        if is_continuing_run and turn is not None:
+            graph_input = Command(
+                resume={
+                    "action": "continue",
+                    "request_id": turn.request_id,
+                    "pause_version": turn.pause_version,
+                }
+            )
+        else:
+            graph_input = {
+                "rounds": 0,
+                "request_id": turn.request_id if turn is not None else "",
+                "messages": list(messages),
+                "visible_ids": sorted(visible_ids),
+                "tool_calls": [],
+                "answering_tickets": False,
+                "pending_draft": None,
+                "result": None,
+                "disconnected": False,
+                "user_paused": False,
+                "user_stopped": False,
+                "partial_text": "",
+            }
 
         final_state: AgentGraphState = {}
         saw_interrupt = False
         trace.stage = "graph_run"
         async with aclosing(
             agent_graph.astream(
-                initial_state,
+                graph_input,
                 config=graph_config,
                 stream_mode=["custom", "values"],
             )
@@ -703,7 +1219,7 @@ async def stream_agent_answer(
                         saw_interrupt = True
                     final_state = data
 
-        # 先识别并核对实际持久化中断，完成业务挂起落库并发送 approval_required 后立即释放本次 SSE
+        # 1. 优先识别售后草稿人工确认中断（若工具刚进入人工确认流程，展示真实售后确认卡片）
         if saw_interrupt and turn is not None and checkpointer is not None:
             trace.stage = "checkpoint_read"
             snap = await agent_graph.aget_state(graph_config)
@@ -728,6 +1244,61 @@ async def stream_agent_answer(
                 )
                 return
 
+            # 2. 识别用户主动回答暂停安全检查点：落盘 PAUSED 状态并释放锁与当前 SSE 连接
+            if (
+                snap
+                and "pause_checkpoint" in (snap.next or ())
+                and snap.values.get("request_id") == turn.request_id
+            ):
+                trace.stage = "user_pause_save"
+                completed_r = int(snap.values.get("rounds") or 0)
+                paused_view = await run_in_threadpool(
+                    pause_answer_turn,
+                    session,
+                    current_user,
+                    turn,
+                    partial_text,
+                    completed_r,
+                )
+                yield sse(
+                    "paused",
+                    {
+                        "conversation_id": turn.conversation_id,
+                        "title": turn.title,
+                        **paused_view.model_dump(mode="json"),
+                    },
+                )
+                return
+
+        # 3. 识别用户主动点击“停止回答”：保留已有文字标为已停止，清理快照与会话锁，不下发错误提示
+        if turn is not None and (
+            final_state.get("user_stopped")
+            or (run_ctrl is not None and run_ctrl.stop_requested)
+        ):
+            trace.stage = "user_stop_finalize"
+            stopped_text = await run_in_threadpool(
+                finalize_stopped_turn_in_db,
+                session,
+                current_user,
+                turn.conversation_id,
+                turn.request_id,
+                partial_text,
+                turn.lock_id,
+            )
+            turn.finished = True
+            if checkpointer is not None:
+                await checkpointer.adelete_thread(turn.conversation_id)
+            yield sse(
+                "stopped",
+                {
+                    "conversation_id": turn.conversation_id,
+                    "title": turn.title,
+                    "request_id": turn.request_id,
+                    "partial_text": stopped_text,
+                },
+            )
+            return
+
         if final_state.get("disconnected"):
             trace.report("client_disconnected")
             return
@@ -741,7 +1312,16 @@ async def stream_agent_answer(
 
         if turn is not None:
             trace.stage = "complete_turn"
-            result = await run_in_threadpool(complete_turn, session, turn, result)
+            in_flight_tools = [
+                m
+                for m in (final_state.get("in_flight_messages") or [])
+                if isinstance(m, dict) and m.get("role") == "tool"
+            ]
+            result = await run_in_threadpool(
+                complete_turn, session, turn, result, in_flight_tools
+            )
+            if checkpointer is not None:
+                await checkpointer.adelete_thread(turn.conversation_id)
         yield sse("done", result.model_dump(mode="json"))
         return
 
@@ -773,6 +1353,10 @@ async def stream_agent_answer(
             except Exception as exc:
                 trace.report("fallback_failed", exc)
         yield sse("error", {"code": 502, "message": "问答模型暂时不可用，请重试"})
+    except ContextBudgetExceededError as exc:
+        trace.stage = "context_trim"
+        trace.report("context_budget_exceeded", exc)
+        yield sse("error", {"code": 400, "message": str(exc)})
     except ValueError as exc:
         trace.report("validation_failed", exc)
         yield sse("error", {"code": 502, "message": "未能获得完整有效的回答，请重试"})
@@ -788,26 +1372,50 @@ async def stream_agent_answer(
             trace.report("stream_cancelled")
         raise
     finally:
+        unregister_run_controller(run_ctrl)
         if turn is not None and not turn.finished:
-            # 为什么必须用 `CancelScope(shield=True)` 包裹 `fail_turn`：
-            # - 当浏览器主动断开（如 AbortController 停止、切页或刷新）时，ASGI 服务器会取消当前协程；
-            # - 在已取消的协程上下文中，任何普通的 `await` 都会立刻再次抛出 `CancelledError`；
-            # - 如果不加 `shield=True` 屏蔽外层取消信号，`await run_in_threadpool(fail_turn, ...)` 根本来不及执行，
-            #   导致数据库里会话表的并发锁 `active_request_id` 永远无法释放，用户后续发起提问会持续报 409 冲突！
-            # - 同时把 `partial_text` 一并传给 `fail_turn` 落库，保留中断前已经展示给用户的半段正文。
             with CancelScope(shield=True):
                 try:
-                    await run_in_threadpool(
-                        fail_turn,
-                        session,
-                        turn,
-                        partial_text,
-                        "回答中断或生成失败",
-                        "interrupted",
-                    )
+                    if turn.is_continuing and not (
+                        run_ctrl is not None and run_ctrl.stop_requested
+                    ):
+                        await run_in_threadpool(
+                            release_continue_lock_on_error, session, turn
+                        )
+                    else:
+                        await run_in_threadpool(
+                            fail_turn,
+                            session,
+                            turn,
+                            partial_text,
+                            "回答中断或生成失败",
+                            "interrupted",
+                        )
                 except Exception as exc:
                     trace.report("cleanup_failed", exc)
                     raise
+
+
+async def stream_agent_continue(
+    payload: AgentContinueInput,
+    request: Request,
+    session: Session,
+    current_user: User,
+    turn: ChatTurn,
+) -> AsyncIterator[str]:
+    """从已确认的 `pause_checkpoint` 检查点恢复继续生成回答，复用原用户问题与已完成工具结果，绝不重复写入用户消息。"""
+    synthetic_input = AgentInput(
+        message=turn.question or "继续回答",
+        conversation_id=payload.conversation_id,
+    )
+    async for frame in stream_agent_answer(
+        synthetic_input,
+        request,
+        session,
+        current_user,
+        turn,
+    ):
+        yield frame
 
 
 def fallback_message(kind: str, session: Session, current_user: User) -> str:

@@ -30,6 +30,8 @@
 """
 
 import json
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from openai.types.chat import ChatCompletionToolParam
 from sqlalchemy import Float, cast, func, or_, select
@@ -45,6 +47,13 @@ from ..schemas.agent import (
     Search_order_summaryArgs,
     Search_ticket_summaryArgs,
     SearchKnowledgeArgs,
+)
+from ..schemas.memory import (
+    DeleteUserMemoryToolArgs,
+    SaveUserMemoryToolArgs,
+    SearchUserMemoriesToolArgs,
+    UpdateUserMemoryToolArgs,
+    contains_sensitive_info,
 )
 from ..schemas.order import orderstatus
 
@@ -148,6 +157,45 @@ ORDER_TOOL: list[ChatCompletionToolParam] = [
             "parameters": PrepareAfterSalesArgs.model_json_schema(),
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_user_memory",
+            "description": (
+                "保存当前登录用户明确要求长期记住的个人偏好（订单默认查询状态、工单默认查询状态、回复风格简洁/详细、"
+                "列表/表格展示方式、订单排序偏好、最近7/30/90天订单）。"
+                "仅当用户明确表达“记住/以后默认/今后都/平时只关注”等长期意图时调用；单次临时查询（如“这次查全部”）严禁调用；严禁保存密码或敏感信息。"
+            ),
+            "parameters": SaveUserMemoryToolArgs.model_json_schema(),
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_user_memories",
+            "description": "查询当前登录用户已保存的所有跨会话长期记忆与习惯偏好（如用户问“你现在记住了我的哪些习惯？”时调用）。",
+            "parameters": SearchUserMemoriesToolArgs.model_json_schema(),
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_user_memory",
+            "description": "修改当前登录用户已保存的某项长期习惯偏好（如“把我默认查询待付款订单的习惯改成查询待发货订单”）。",
+            "parameters": UpdateUserMemoryToolArgs.model_json_schema(),
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_user_memory",
+            "description": (
+                "忘记/删除当前登录用户指定的单条长期记忆，或清空全部长期记忆。"
+                "注意：当 delete_all=true 清空全部记忆时属于破坏性操作，若用户尚未二次确认，传 confirmed=false 先向用户确认。"
+            ),
+            "parameters": DeleteUserMemoryToolArgs.model_json_schema(),
+        },
+    },
 ]
 
 # =============================================================================
@@ -188,6 +236,9 @@ AGENT_RULES = (
     "回答工单统计结果时严格依据 search_ticket_summaryArgs 返回的数字和 status_label，无工单时如实告知暂无工单，仅解答工单统计问题时将 route 设为 answer、order_id 设为 null。"
     "当用户明确针对某笔订单申请售后、退换货或退款建单时：若尚不知晓订单号先调用 lookup_orders 查询，"
     "若存在多笔订单无法唯一定位则先追问用户确认订单号；定位到唯一真实订单后调用 prepare_after_sales_ticket 生成售后工单草稿交由用户确认。"
+    "关于跨会话长期记忆：仅当用户明确要求记住长期偏好时可调用 save_user_memory 或 update_user_memory；"
+    "当用户询问记住了哪些习惯时调用 search_user_memories；当用户要求忘记某项偏好或清空全部记忆时调用 delete_user_memory（清空全部记忆需二次确认）；"
+    "若用户本轮提出了明确查询条件（如“这次查全部订单”），必须优先执行本轮指令且不得篡改原有长期偏好。"
 )
 STREAM_SYSTEM_PROMPT = AGENT_RULES + (
     "查询工单列表、状态或待审核工单时，先发起 approve_tickets 工具调用（若已提供），收到结果后再输出正文。"
@@ -221,36 +272,39 @@ def find_owned_order(session: Session, current_user: User, order_ref: str) -> Or
 
 
 def lookup_orders(
-    session: Session, current_user: User, order_ref: str | None
+    session: Session,
+    current_user: User,
+    order_ref: str | None,
+    *,
+    status: str | None = None,
+    sort_by: str | None = None,
+    recent_days: int | None = None,
+    applied_preference: dict[str, Any] | None = None,
 ) -> tuple[str, set[str]]:
-    """只读查询当前登录用户的订单，并返回 `(工具结果 JSON 字符串, 可见订单 ID 白名单集合)`。
-
-    【作用】
-    响应大模型的 `lookup_orders` 工具调用，从关系型数据库中按当前登录用户身份查询订单明细，
-    格式化为精简、可读且带中文状态标签的 JSON 观察结果（Observation）回传给模型，
-    同时返回本次查到的真实订单 ID 集合，供流式编排层维护防幻觉白名单 `visible_ids`。
-
-    【类似的方法 / 替代方案】
-    - 截断探测：也可以先执行 `SELECT COUNT(*)` 再 `LIMIT 10`，或把全部订单返回给模型。
-    - 权限控制：也可以让模型传入 `username` 参数（极不安全，绝对禁止）。
-
-    【为什么这么做】
-    1. 服务端硬编码权限隔离：查询条件强制附加 `Order.username == current_user.username`，
-       安全边界由服务端鉴权态（`current_user`）决定，绝不信任模型或用户输入传入的用户标识，
-       从根源杜绝越权查询他人订单。
-    2. `limit(11)` + `[:10]` 的 N+1 截断探测技巧：只需 1 次 SQL 查询即可精确得出 `truncated`（是否还有更多数据），
-       既省去一次额外的 `COUNT(*)` 查库开销，又避免订单数过多时瞬间撑爆模型上下文窗口（Context Window）。
-    3. 附带 `note` 事实边界提示：直接在观察结果里提醒模型“物流明细和退款结果需另行核实”，
-       强化事实依据（Grounding），降低模型脑补物流信息的概率。
-    """
+    """只读查询当前登录用户的订单，并返回 `(工具结果 JSON 字符串, 可见订单 ID 白名单集合)`。"""
     query = select(Order).where(Order.username == current_user.username)
     if order_ref:
         # 兼容用户既可能报业务订单号（Order.order），也可能报系统主键（Order.id）。
         query = query.where(or_(Order.order == order_ref, Order.id == order_ref))
+    else:
+        if status:
+            query = query.where(Order.status == status)
+        if recent_days and recent_days > 0:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=recent_days)).strftime("%Y-%m-%d")
+            query = query.where(Order.created_at >= cutoff)
+        if sort_by == "created_at_desc":
+            query = query.order_by(Order.created_at.desc(), Order.id)
+        elif sort_by == "created_at_asc":
+            query = query.order_by(Order.created_at.asc(), Order.id)
+        elif sort_by == "amount_desc":
+            query = query.order_by(cast(Order.money, Float).desc(), Order.id)
+        elif sort_by == "amount_asc":
+            query = query.order_by(cast(Order.money, Float).asc(), Order.id)
+
     # N+1 截断探测：最多多取 1 条用来判断是否存在未展示的剩余订单，再截断为最多 10 条喂给大模型。
     rows = session.scalars(query.limit(11)).all()
     visible = rows[:10]
-    result = {
+    result: dict[str, Any] = {
         "orders": [
             {
                 "id": row.id,
@@ -265,37 +319,30 @@ def lookup_orders(
         "truncated": len(rows) > 10,
         "note": "物流明细和退款结果需要另行核实。",
     }
-    # ensure_ascii=False 让中文直接进入模型上下文，既省 Token 又便于日志排查；
-    # 第二个返回值收集本次真实查到的订单 ID，并入上游的 `visible_ids` 白名单。
+    if applied_preference:
+        result["applied_preference"] = applied_preference
     return json.dumps(result, ensure_ascii=False), {row.id for row in visible}
 
 
 def approve_tickets(
-    session: Session, current_user: User, ticket_ref: str | None
+    session: Session,
+    current_user: User,
+    ticket_ref: str | None,
+    *,
+    status: str | None = None,
+    applied_preference: dict[str, Any] | None = None,
 ) -> tuple[str, set[str]]:
-    """只读查询当前登录用户可见的工单，并返回 `(工单 JSON 字符串, 可见工单 ID 集合)`。
-
-    【作用】
-    响应大模型的 `approve_tickets` 工具调用，复用工单领域服务（`tickets.py`）查询单个工单或工单列表，
-    包含工单状态及流转审批事件 `events`，帮助模型准确回答工单进度与驳回原因。
-
-    【为什么这么做】
-    1. 延迟导入（Lazy Import）：在函数内部 `from .tickets import ...`，避免多个 service 模块互相引用时触发循环导入（Circular Import）。
-    2. 复用领域服务鉴权：不在这里重复写一套 SQL 权限过滤，而是直接复用 `read_ticket` / `list_tickets`，
-       确保 Agent 看到的工单范围与前端页面、审批中心遵循完全一致的角色与租户权限规则。
-    3. 携带 `events` 审批轨迹：驳回理由、审批人备注等关键信息保存在 `events` 中，
-       若不返回，用户在多轮对话中追问“为什么驳回”时模型将缺乏依据而产生幻觉。
-    """
+    """只读查询当前登录用户可见的工单，并返回 `(工单 JSON 字符串, 可见工单 ID 集合)`。"""
     from .tickets import list_tickets, read_ticket
 
     if ticket_ref:
         ticket = read_ticket(session, current_user, ticket_ref)
         tickets = [ticket] if ticket else []
     else:
-        tickets = list_tickets(session, current_user)
+        tickets = list_tickets(session, current_user, status=status)
     # 最多返回 10 条，与 truncated 标记保持严格一致；不切片的话工单过多会撑爆上下文，且会导致 truncated 语义矛盾。
     visible = tickets[:10]
-    result = {
+    result: dict[str, Any] = {
         "tickets": [
             {
                 "id": ticket.id,
@@ -312,6 +359,8 @@ def approve_tickets(
         ],
         "truncated": len(tickets) > 10,
     }
+    if applied_preference:
+        result["applied_preference"] = applied_preference
     return json.dumps(result, ensure_ascii=False), {ticket.id for ticket in visible}
 
 
@@ -321,36 +370,79 @@ def execute_order_tool(
     session: Session,
     current_user: User,
     settings: Settings | None = None,
+    *,
+    active_memories: list[dict[str, Any]] | None = None,
+    turn_directives: dict[str, Any] | None = None,
 ) -> tuple[str, set[str]]:
-    """统一分发、校验并执行大模型发起的 Function Calling 工具调用（Tool Dispatcher）。
-
-    【作用】
-    作为流式编排层（`agent_stream.py`）与各具体只读业务工具之间的唯一调度关口：
-    1. 根据模型返回的 `name` 路由到对应工具函数；
-    2. 用对应的 Pydantic Schema 对模型生成的原始 JSON 字符串 `arguments` 进行严格反序列化与类型校验；
-    3. 返回 `(observation_json, ids)` 二元组，其中 `observation_json` 会作为 `role="tool"` 消息写回对话历史。
-
-    【类似的方法 / 替代方案】
-    - 方案 A（当前采用）：显式 `if/elif` 白名单路由 + Pydantic 校验。
-    - 方案 B：工具注册表字典（`TOOL_REGISTRY: dict[str, Callable]`）或装饰器自动注册（如 LangChain `@tool`）。
-    - 方案 C：通过 `getattr(module, name)` 反射调用（风险较高，易被模型名冲突或安全审计拒绝）。
-
-    【为什么这么做】
-    1. 显式白名单最安全直观：本项目工具数量少（3 个），静态路由让调用关系一目了然，杜绝反射调用任意函数的安全隐患。
-    2. 优雅降级与模型自愈（Self-Correction）：
-       大模型偶尔会产生格式不合法的 JSON 参数、传入未定义字段或拼错工具名。
-       捕获 `(ValueError, TypeError)` 并返回 `{"error": "工具名称或参数无效"}` 作为工具结果喂回模型，
-       而不是直接抛异常终止整个请求——模型看到错误反馈后，往往能在下一轮自动修正参数并重新调用成功；
-       同时返回空集合 `set()`，确保异常调用绝不污染已核实 ID 白名单。
-    """
+    """统一分发、校验并执行大模型发起的只读查询与统计工具调用（支持长期偏好与本轮明确指令仲裁）。"""
+    directives = turn_directives or {}
+    mem_by_key = {
+        str(m.get("memory_key")): (
+            m.get("memory_value") if isinstance(m.get("memory_value"), dict) else {}
+        )
+        for m in (active_memories or [])
+        if isinstance(m, dict) and m.get("memory_key")
+    }
     try:
         if name == "approve_tickets":
-            # 使用 Pydantic 校验模型生成的 JSON 字符串，自动拦截字段类型错误或非法结构。
             args = DashaapproveArgs.model_validate_json(arguments)
-            return approve_tickets(session, current_user, args.ticket_ref)
+            eff_status: str | None = args.status
+            applied_pref: dict[str, Any] | None = None
+            if args.ticket_ref is None:
+                if directives.get("override_ticket_all"):
+                    eff_status = None
+                elif directives.get("explicit_ticket_status"):
+                    eff_status = str(directives["explicit_ticket_status"])
+                elif eff_status is None and "ticket_default_status" in mem_by_key:
+                    pref_status = mem_by_key["ticket_default_status"].get("status")
+                    if isinstance(pref_status, str):
+                        eff_status = pref_status
+                        applied_pref = {"ticket_default_status": pref_status}
+            return approve_tickets(
+                session,
+                current_user,
+                args.ticket_ref,
+                status=eff_status,
+                applied_preference=applied_pref,
+            )
         elif name == "lookup_orders":
             args = DashorderArgs.model_validate_json(arguments)
-            return lookup_orders(session, current_user, args.order_ref)
+            eff_status = args.status
+            eff_sort: str | None = None
+            eff_days: int | None = None
+            applied_pref = {}
+            if args.order_ref is None:
+                if directives.get("override_order_all"):
+                    # 本轮明确要求“查看全部/所有订单”：无条件覆盖历史默认状态与时间筛选偏好
+                    eff_status = None
+                    eff_days = None
+                else:
+                    if directives.get("explicit_order_status"):
+                        eff_status = str(directives["explicit_order_status"])
+                    elif eff_status is None and "order_default_status" in mem_by_key:
+                        pref_status = mem_by_key["order_default_status"].get("status")
+                        if isinstance(pref_status, str):
+                            eff_status = pref_status
+                            applied_pref["order_default_status"] = pref_status
+                    if "order_time_range" in mem_by_key:
+                        pref_days = mem_by_key["order_time_range"].get("days")
+                        if isinstance(pref_days, int) and pref_days > 0:
+                            eff_days = pref_days
+                            applied_pref["order_time_range_days"] = pref_days
+                if "order_sort" in mem_by_key:
+                    pref_sort = mem_by_key["order_sort"].get("sort_by")
+                    if isinstance(pref_sort, str):
+                        eff_sort = pref_sort
+                        applied_pref["order_sort"] = pref_sort
+            return lookup_orders(
+                session,
+                current_user,
+                args.order_ref,
+                status=eff_status,
+                sort_by=eff_sort,
+                recent_days=eff_days,
+                applied_preference=applied_pref or None,
+            )
         elif name == "search_knowledgeArgs":
             args = SearchKnowledgeArgs.model_validate_json(arguments)
             return search_knowledge(
@@ -363,10 +455,153 @@ def execute_order_tool(
             args = Search_ticket_summaryArgs.model_validate_json(arguments)
             return search_ticket_summary(session, current_user, args.status)
         else:
-            # 拦截模型幻觉编造的未知工具名，交由下方 except 转为可恢复的错误 Observation。
             raise ValueError("未知工具")
     except (ValueError, TypeError):
         return json.dumps({"error": "工具名称或参数无效"}, ensure_ascii=False), set()
+
+
+MEMORY_TOOL_NAMES = frozenset(
+    {
+        "save_user_memory",
+        "search_user_memories",
+        "update_user_memory",
+        "delete_user_memory",
+    }
+)
+
+
+def execute_memory_tool(
+    name: str,
+    arguments: str,
+    session: Session,
+    current_user: User,
+    *,
+    user_message: str,
+    conversation_id: str | None = None,
+    memory_enabled: bool = True,
+    turn_directives: dict[str, Any] | None = None,
+) -> str:
+    """安全执行用户长期记忆管理工具调用（强制校验本轮用户授权、敏感信息过滤、记忆开关与清空二次确认）。"""
+    from .memory import (
+        clear_user_memories,
+        delete_user_memory_by_key,
+        list_user_memories,
+        upsert_user_memory,
+    )
+
+    directives = turn_directives or {}
+    try:
+        if name == "search_user_memories":
+            args = SearchUserMemoriesToolArgs.model_validate_json(arguments)
+            items = list_user_memories(session, current_user, memory_type=args.memory_type)
+            return json.dumps(
+                {
+                    "memory_enabled": memory_enabled,
+                    "count": len(items),
+                    "memories": [
+                        {
+                            "memory_type": it.memory_type,
+                            "memory_type_label": it.memory_type_label,
+                            "memory_key": it.memory_key,
+                            "memory_value": it.memory_value,
+                            "display_text": it.display_text,
+                            "updated_at": it.updated_at.isoformat(),
+                        }
+                        for it in items
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+        if not memory_enabled:
+            return json.dumps(
+                {
+                    "status": "disabled",
+                    "message": "当前用户的长期记忆功能已关闭，未保存或修改长期记忆；可在记忆管理中心重新开启。",
+                },
+                ensure_ascii=False,
+            )
+
+        if name in {"save_user_memory", "update_user_memory"}:
+            # 安全铁律：拦截含敏感信息的输入，以及未获用户明确长期授权（如单次“这次查...”或来自工具/知识库诱导）的写入请求
+            if contains_sensitive_info(user_message):
+                return json.dumps(
+                    {"error": "检测到密码、密钥、身份证或银行卡等敏感信息，系统拒绝写入长期记忆"},
+                    ensure_ascii=False,
+                )
+            if directives.get("is_temporary") or not directives.get("has_long_term_save_intent"):
+                return json.dumps(
+                    {
+                        "status": "skipped",
+                        "message": "用户本轮属于单次临时查询或未明确表达长期记忆授权，不保存为长期偏好",
+                    },
+                    ensure_ascii=False,
+                )
+            if name == "save_user_memory":
+                save_args = SaveUserMemoryToolArgs.model_validate_json(arguments)
+                key, val = save_args.memory_key, save_args.memory_value
+            else:
+                upd_args = UpdateUserMemoryToolArgs.model_validate_json(arguments)
+                key, val = upd_args.memory_key, upd_args.memory_value
+
+            saved_item, changed = upsert_user_memory(
+                session,
+                current_user,
+                key,
+                val,
+                source="user_message",
+                source_conversation_id=conversation_id,
+            )
+            return json.dumps(
+                {
+                    "status": "saved" if changed else "unchanged",
+                    "memory_key": saved_item.memory_key,
+                    "memory_type_label": saved_item.memory_type_label,
+                    "display_text": saved_item.display_text,
+                    "version": saved_item.version,
+                },
+                ensure_ascii=False,
+            )
+
+        if name == "delete_user_memory":
+            del_args = DeleteUserMemoryToolArgs.model_validate_json(arguments)
+            if del_args.delete_all:
+                user_confirmed = bool(del_args.confirmed and directives.get("confirmed_clear_all"))
+                if not user_confirmed:
+                    return json.dumps(
+                        {
+                            "status": "requires_confirmation",
+                            "requires_confirmation": True,
+                            "message": "清空全部长期记忆属于不可逆操作，请先向用户明确询问二次确认（例如回复“确认清空全部记忆”后再执行）。",
+                        },
+                        ensure_ascii=False,
+                    )
+                deleted_count = clear_user_memories(session, current_user)
+                return json.dumps(
+                    {
+                        "status": "cleared_all",
+                        "deleted_count": deleted_count,
+                        "message": f"已清空当前用户的全部 {deleted_count} 条长期记忆",
+                    },
+                    ensure_ascii=False,
+                )
+            if not del_args.memory_key:
+                return json.dumps(
+                    {"error": "删除单条记忆时必须指定 memory_key"},
+                    ensure_ascii=False,
+                )
+            existed = delete_user_memory_by_key(session, current_user, del_args.memory_key)
+            return json.dumps(
+                {
+                    "status": "deleted" if existed else "not_found",
+                    "memory_key": del_args.memory_key,
+                },
+                ensure_ascii=False,
+            )
+
+        raise ValueError("未知记忆工具")
+    except (ValueError, TypeError) as exc:
+        return json.dumps({"error": f"记忆工具参数无效: {exc}"}, ensure_ascii=False)
 
 
 def search_knowledge(

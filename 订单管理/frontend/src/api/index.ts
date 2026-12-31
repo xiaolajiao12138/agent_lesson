@@ -5,6 +5,9 @@ import { http } from "../utils/http/axios";
 import type { Result } from "../utils/http/axios/types";
 import { consumeAnswerStream, type AnswerStreamEvent } from "../utils/answerStream";
 import type {
+  AgentContinueInput,
+  AgentControlResult,
+  AgentPauseControlInput,
   AgentResumeInput,
   ChatInput,
   ChatStreamOutcome,
@@ -17,12 +20,19 @@ import type {
   ListParams,
   LoginInput,
   LoginResult,
+  MemoryClearResult,
+  MemoryCreateInput,
+  MemoryOverviewResult,
+  MemorySettingInput,
+  MemorySettingResult,
+  MemoryUpdateInput,
   OrderListPage,
   ReviewInput,
   Ticket,
   TicketQuery,
   TransferInput,
   User,
+  UserMemoryItem,
 } from "../types";
 const idPath = (id: string) => encodeURIComponent(id);
 
@@ -58,6 +68,17 @@ export const api = {
     );
     return consumeAnswerStream(stream, onEvent, signal);
   },
+  pauseAnswer: (data: AgentPauseControlInput): Promise<AgentControlResult> =>
+    http.post<AgentControlResult>({ url: '/agent/answer/pause', data }),
+  continueStream: async (data: AgentContinueInput, onEvent: (event: AnswerStreamEvent) => void, signal?: AbortSignal): Promise<ChatStreamOutcome> => {
+    const stream = await http.post<ReadableStream<Uint8Array>>(
+      { url: '/agent/answer/continue', data, adapter: 'fetch', responseType: 'stream', timeout: 90000, signal },
+      { isTransformResponse: false },
+    );
+    return consumeAnswerStream(stream, onEvent, signal);
+  },
+  stopAnswer: (data: AgentPauseControlInput): Promise<AgentControlResult> =>
+    http.post<AgentControlResult>({ url: '/agent/answer/stop', data }),
   transfer: (data: TransferInput, key: string): Promise<Ticket> =>
     http.post<Ticket>({
       url: "/tickets",
@@ -90,5 +111,20 @@ export const api = {
     http.post<KnowledgeRecallItem[]>({
       url: "/knowledge/recall",
       data: { query, top_k },
+    }),
+  memories: (): Promise<MemoryOverviewResult> =>
+    http.get<MemoryOverviewResult>({ url: "/memories" }),
+  updateMemorySetting: (data: MemorySettingInput): Promise<MemorySettingResult> =>
+    http.request<MemorySettingResult>({ url: "/memories/settings", method: "PUT", data }),
+  createMemory: (data: MemoryCreateInput): Promise<UserMemoryItem> =>
+    http.post<UserMemoryItem>({ url: "/memories", data }),
+  updateMemory: (id: string, data: MemoryUpdateInput): Promise<UserMemoryItem> =>
+    http.request<UserMemoryItem>({ url: `/memories/${idPath(id)}`, method: "PUT", data }),
+  deleteMemory: (id: string): Promise<null> =>
+    http.delete<null>({ url: `/memories/${idPath(id)}` }),
+  clearMemories: (confirm = true): Promise<MemoryClearResult> =>
+    http.delete<MemoryClearResult>({
+      url: "/memories",
+      params: { confirm },
     }),
 };

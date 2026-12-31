@@ -28,7 +28,10 @@ from ...db import Database
 from ...models.conversation import Conversation
 from ...models.user import User
 from ...schemas.agent import (
+    AgentContinueInput,
+    AgentControlResult,
     AgentInput,
+    AgentPauseControlInput,
     AgentResumeInput,
     ConversationDetail,
     ConversationSummary,
@@ -39,13 +42,20 @@ from ...schemas.agent import (
 )
 from ...schemas.base import ApiResponse
 from ...services.agent import STREAM_SYSTEM_PROMPT
-from ...services.agent_stream import stream_agent_answer, stream_agent_resume
+from ...services.agent_stream import (
+    stream_agent_answer,
+    stream_agent_continue,
+    stream_agent_resume,
+)
 from ...services.conversations import (
+    begin_continue_turn,
     begin_resume_turn,
     begin_turn,
     owned_conversation,
     reconcile_conversation_state,
+    request_pause_turn,
     saved_messages,
+    stop_turn_by_user,
 )
 from ...services.tickets import approve_ticket, create_ticket, list_tickets, read_ticket
 from .auth import get_current_user
@@ -138,6 +148,50 @@ async def agentanswer_resume(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@agent_router.post("/answer/pause", response_model=ApiResponse[AgentControlResult])
+def agentanswer_pause(
+    payload: AgentPauseControlInput,
+    session: Database,
+    current_user: User = Depends(get_current_user),
+) -> ApiResponse[AgentControlResult]:
+    """用户主动暂停当前回答的独立控制通道接口（区分 pausing 已受理与 paused 已落盘，不直接 abort 原 SSE）。"""
+    result = request_pause_turn(session, current_user, payload)
+    return ApiResponse(data=result)
+
+
+@agent_router.post("/answer/continue")
+async def agentanswer_continue(
+    payload: AgentContinueInput,
+    request: Request,
+    session: Database,
+    current_user: User = Depends(check_stream_rate_limiter),
+) -> StreamingResponse:
+    """用户点击“继续回答”从已确认暂停断点恢复生成的流式接口（SSE）。"""
+    if getattr(request.app.state, "llm_client", None) is None:
+        raise HTTPException(status_code=503, detail="问答模型尚未配置")
+    checkpointer = getattr(request.app.state, "checkpointer", None)
+    await run_in_threadpool(owned_conversation, session, current_user, payload.conversation_id)
+    turn = await begin_continue_turn(session, current_user, payload, checkpointer)
+    return StreamingResponse(
+        stream_agent_continue(payload, request, session, current_user, turn),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@agent_router.post("/answer/stop", response_model=ApiResponse[AgentControlResult])
+async def agentanswer_stop(
+    payload: AgentPauseControlInput,
+    request: Request,
+    session: Database,
+    current_user: User = Depends(get_current_user),
+) -> ApiResponse[AgentControlResult]:
+    """用户主动停止运行中或已暂停的回答（保留已有文字标记已停止，释放资源并禁止旧恢复请求）。"""
+    checkpointer = getattr(request.app.state, "checkpointer", None)
+    result = await stop_turn_by_user(session, current_user, payload, checkpointer)
+    return ApiResponse(data=result)
 
 
 @agent_router.get("/conversations", response_model=ApiResponse[list[ConversationSummary]])

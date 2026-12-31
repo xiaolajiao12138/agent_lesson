@@ -13,10 +13,10 @@ from app.core.config import Settings  # noqa: E402
 from app.db import Base, build_engine  # noqa: E402
 
 # 关键：必须显式导入全部 ORM 模型，把所有表注册进 Base.metadata，否则 autogenerate 会漏表或误删表！
-from app.models import conversation, knowledge, order, ticket, user  # noqa: E402
+from app.models import conversation, knowledge, memory, order, ticket, user  # noqa: E402
 
 # 显式引用这些模型模块，防止编辑器/Ruff保存时误判为“未使用导入”自动删除
-_REGISTERED_MODELS = (conversation, knowledge, order, ticket, user)
+_REGISTERED_MODELS = (conversation, knowledge, memory, order, ticket, user)
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

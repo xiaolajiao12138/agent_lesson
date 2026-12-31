@@ -59,7 +59,7 @@ class AgentTrace:
                      e["loc"][0] in ("route", "order_id", "message", "ticket") else None}
                     for e in exc.errors(include_input=False, include_context=False)[:5]
                 ]
-            elif type(exc) in (ValueError, PermissionError, RuntimeError) and str(exc) in {
+            elif isinstance(exc, (ValueError, PermissionError, RuntimeError)) and str(exc) in {
                 "模型未返回有效答案", "未经核实的订单", "模型输出不允许包含工单数据",
                 "工具参数未完整返回", "模型同时输出了答案与工具调用", "回答过长",
                 "回答元信息过长", "回答正文过长", "问答模型未在限定轮次内完成回答",
@@ -68,6 +68,11 @@ class AgentTrace:
                 "会话锁已失效，无法保存待确认售后草稿", "会话锁已变更，放弃过期的结果写入",
                 "缺少有效的待确认售后草稿", "无效的断点恢复指令",
                 "恢复指令与当前挂起草稿不匹配", "不支持的确认动作",
+                "当前输入或上下文超出模型处理容量上限，请精简问题或新建对话后分步提问",
+                "长期记忆读取失败", "记忆提取格式错误", "记忆数据库写入失败",
+                "摘要生成失败", "上下文超出预算", "模型返回空摘要", "记忆归属校验失败",
+                "回答暂停快照已丢失或不可恢复", "无法继续已停止或已完成的回答",
+                "会话锁已失效，无法保存回答暂停快照", "用户主动暂停回答", "用户主动停止回答",
             }:
                 record["reason"] = str(exc)
             if getattr(exc, "status_code", None):
@@ -77,3 +82,24 @@ class AgentTrace:
                 record["cause_type"] = type(cause).__name__
         logger.log(logging.ERROR if exc else logging.WARNING,
                    "%s", json.dumps(record, ensure_ascii=False))
+
+
+def report_control_diagnostic(
+    *,
+    stage: str,
+    event: str,
+    conversation_id: str | None = None,
+    request_id: str | None = None,
+    reason: str | None = None,
+) -> None:
+    """记录暂停/继续/停止控制通道与快照对账的脱敏诊断事件（不含任何用户提问或回答正文）。"""
+    record: dict = {
+        "time": datetime.now(timezone.utc).isoformat(),
+        "stage": stage,
+        "event": event,
+        "conversation_id": conversation_id,
+        "request_id": request_id,
+    }
+    if reason:
+        record["reason"] = reason
+    logger.warning("%s", json.dumps(record, ensure_ascii=False))

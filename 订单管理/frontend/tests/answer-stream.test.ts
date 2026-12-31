@@ -81,4 +81,68 @@ describe('客服流式响应', () => {
       { type: 'status', message: '正在核实订单并生成售后草稿' },
     ]);
   });
+
+  it('首帧解析 request_id，并支持 reset_delta 替换通知及 paused / stopped 终态返回', async () => {
+    const received: AnswerStreamEvent[] = [];
+    const pausedOutcome = await consumeAnswerStream(
+      streamOf(
+        event('conversation', { id: 'chat-p1', title: '订单分析', request_id: 'req-001' }) +
+        event('delta', { content: '半截回答' }) +
+        event('paused', {
+          conversation_id: 'chat-p1',
+          title: '订单分析',
+          request_id: 'req-001',
+          pause_version: 1,
+          status: 'PAUSED',
+          question: '帮我分析订单',
+          partial_text: '半截回答',
+          can_continue: true,
+          can_stop: true,
+        }),
+      ),
+      value => received.push(value),
+    );
+    expect(received).toEqual([
+      { type: 'conversation', id: 'chat-p1', title: '订单分析', request_id: 'req-001' },
+      { type: 'delta', content: '半截回答' },
+    ]);
+    expect(pausedOutcome).toEqual({
+      paused: true,
+      conversation_id: 'chat-p1',
+      title: '订单分析',
+      request_id: 'req-001',
+      pause_version: 1,
+      status: 'PAUSED',
+      question: '帮我分析订单',
+      partial_text: '半截回答',
+      can_continue: true,
+      can_stop: true,
+    });
+
+    const resetEvents: AnswerStreamEvent[] = [];
+    const stoppedOutcome = await consumeAnswerStream(
+      streamOf(
+        event('reset_delta', { message: '正在重新生成本段回答' }) +
+        event('delta', { content: '重生成片段' }) +
+        event('stopped', {
+          conversation_id: 'chat-p1',
+          title: '订单分析',
+          request_id: 'req-001',
+          partial_text: '重生成片段',
+        }),
+      ),
+      value => resetEvents.push(value),
+    );
+    expect(resetEvents).toEqual([
+      { type: 'reset_delta', message: '正在重新生成本段回答' },
+      { type: 'delta', content: '重生成片段' },
+    ]);
+    expect(stoppedOutcome).toEqual({
+      stopped: true,
+      conversation_id: 'chat-p1',
+      title: '订单分析',
+      request_id: 'req-001',
+      partial_text: '重生成片段',
+    });
+  });
 });
