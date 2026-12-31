@@ -22,12 +22,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
+from starlette.concurrency import run_in_threadpool
 
 from ...db import Database
 from ...models.conversation import Conversation
 from ...models.user import User
 from ...schemas.agent import (
     AgentInput,
+    AgentResumeInput,
     ConversationDetail,
     ConversationSummary,
     SavedChatMessage,
@@ -37,8 +39,14 @@ from ...schemas.agent import (
 )
 from ...schemas.base import ApiResponse
 from ...services.agent import STREAM_SYSTEM_PROMPT
-from ...services.agent_stream import stream_agent_answer
-from ...services.conversations import begin_turn, owned_conversation, saved_messages
+from ...services.agent_stream import stream_agent_answer, stream_agent_resume
+from ...services.conversations import (
+    begin_resume_turn,
+    begin_turn,
+    owned_conversation,
+    reconcile_conversation_state,
+    saved_messages,
+)
 from ...services.tickets import approve_ticket, create_ticket, list_tickets, read_ticket
 from .auth import get_current_user
 
@@ -91,16 +99,43 @@ async def agentanswer_stream(
     if getattr(request.app.state, "llm_client", None) is None:
         raise HTTPException(status_code=503, detail="问答模型尚未配置")
 
+    if payload.conversation_id:
+        await run_in_threadpool(owned_conversation, session, current_user, payload.conversation_id)
+        await reconcile_conversation_state(
+            session,
+            payload.conversation_id,
+            getattr(request.app.state, "checkpointer", None),
+            current_user,
+        )
+
     # 为什么在返回 StreamingResponse 之前就调用 begin_turn：
-    # - begin_turn 会校验会话归属（404）并抢占并发锁（409）。
+    # - begin_turn 会校验会话归属（404）、待确认草稿互斥（409）并抢占并发锁（409）。
     # - 不放在流外部提前执行：权限校验失败或并发冲突就无法以 HTTP 404/409 返回，而是会在 200 流里炸开。
-    turn = begin_turn(session, current_user, payload, STREAM_SYSTEM_PROMPT)
+    turn = await run_in_threadpool(begin_turn, session, current_user, payload, STREAM_SYSTEM_PROMPT)
     return StreamingResponse(
         stream_agent_answer(payload, request, session, current_user, turn),
         media_type="text/event-stream",
-        # 为什么要加这两个响应头：
-        # - Cache-Control: no-cache：防止浏览器或代理缓存 SSE 流，否则可能读到旧响应或卡住不刷新。
-        # - X-Accel-Buffering: no：告诉 Nginx 等反向代理不要攒满缓冲区再转发；不加会导致打字机效果失效，所有字卡到最后一次性弹出。
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@agent_router.post("/answer/resume")
+async def agentanswer_resume(
+    payload: AgentResumeInput,
+    request: Request,
+    session: Database,
+    current_user: User = Depends(check_stream_rate_limiter),
+) -> StreamingResponse:
+    """人工确认或取消售后工单草稿的断点恢复流式接口（SSE）。"""
+    checkpointer = getattr(request.app.state, "checkpointer", None)
+    await run_in_threadpool(owned_conversation, session, current_user, payload.conversation_id)
+    await reconcile_conversation_state(
+        session, payload.conversation_id, checkpointer, current_user
+    )
+    turn = await begin_resume_turn(session, current_user, payload, checkpointer)
+    return StreamingResponse(
+        stream_agent_resume(payload, request, session, current_user, turn),
+        media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
@@ -136,32 +171,34 @@ def conversation_list(session: Database, current_user: User = Depends(get_curren
 @agent_router.get(
     "/conversations/{conversation_id}", response_model=ApiResponse[ConversationDetail]
 )
-def conversation_detail(
+async def conversation_detail(
     conversation_id: str,
+    request: Request,
     session: Database,
     current_user: User = Depends(get_current_user),
 ):
-    """查询单个会话的完整消息记录（含系统消息、工具调用与最终回答，便于前端恢复和问题排查）。
-
-    【作用是什么】
-    - 用户点击历史会话或刷新页面时，按 `conversation_id` 拉取会话元信息与按时间顺序排列的全部消息。
-
-    【类似的方法 / 替代方案】
-    - 可用 SQLAlchemy ORM 关系属性（`relationship` + `selectinload`）一次预加载会话与消息；
-      这里显式分成 `owned_conversation`（校验归属）+ `saved_messages`（按序查消息）两步，
-      数据流向透明，新手更容易看懂权限校验和 SQL 查询各自发生在哪一行。
-    """
-    # 通过 owned_conversation 校验归属权：不校验的话，别人猜到 conversation_id 就能偷看聊天记录（典型 IDOR 越权漏洞）。
-    row = owned_conversation(session, current_user, conversation_id)
-    return ApiResponse(
-        data=ConversationDetail(
-            # 先把会话 ORM 对象校验并序列化为摘要字典，再解包拼接 messages 字段，避免手工重复映射每个基础字段。
-            **ConversationSummary.model_validate(row).model_dump(),
-            messages=[
-                SavedChatMessage.model_validate(item) for item in saved_messages(session, row.id)
-            ],
-        )
+    """查询单个会话的完整消息记录与待确认售后草稿状态（支持跨刷新恢复确认卡片）。"""
+    row = await run_in_threadpool(owned_conversation, session, current_user, conversation_id)
+    draft_state = await reconcile_conversation_state(
+        session,
+        row.id,
+        getattr(request.app.state, "checkpointer", None),
+        current_user,
     )
+
+    def _load_detail() -> ConversationDetail:
+        session.expire_all()
+        fresh_row = owned_conversation(session, current_user, conversation_id)
+        return ConversationDetail(
+            **ConversationSummary.model_validate(fresh_row).model_dump(),
+            messages=[
+                SavedChatMessage.model_validate(item)
+                for item in saved_messages(session, fresh_row.id)
+            ],
+            **draft_state,
+        )
+
+    return ApiResponse(data=await run_in_threadpool(_load_detail))
 
 
 @ticket_router.post("", response_model=ApiResponse[agentticketsResult])

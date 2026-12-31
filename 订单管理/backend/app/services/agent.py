@@ -41,6 +41,7 @@ from ..models.user import User
 from ..schemas.agent import (
     DashaapproveArgs,
     DashorderArgs,
+    PrepareAfterSalesArgs,
     Search_order_summaryArgs,
     Search_ticket_summaryArgs,
     SearchKnowledgeArgs,
@@ -135,6 +136,18 @@ ORDER_TOOL: list[ChatCompletionToolParam] = [
             "parameters": Search_ticket_summaryArgs.model_json_schema(),
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "prepare_after_sales_ticket",
+            "description": (
+                "为当前登录用户的指定订单生成售后申请工单草稿并暂停等待用户人工确认（退货，换货，退款，商品售后等针对订单的建单诉求）。"
+                "调用前若尚不清楚订单号，先调用lookup_orders查询；若用户有多笔订单且未指明哪一笔，先向用户追问确认具体订单号。"
+                "确定唯一订单后调用本工具生成草稿，不要直接声称工单已创建。"
+            ),
+            "parameters": PrepareAfterSalesArgs.model_json_schema(),
+        },
+    },
 ]
 
 # =============================================================================
@@ -173,6 +186,8 @@ AGENT_RULES = (
     "回答订单统计结果时严格依据 get_order_summary 返回的数字和 status_label，无订单时如实告知暂无订单，仅解答统计问题时将 route 设为 answer、order_id 设为 null。"
     "当用户询问工单总数或各状态（待审批、已通过、已驳回）工单数量统计时，优先调用 search_ticket_summaryArgs 获取精确汇总，不要仅凭 approve_tickets 的前 10 条明细自行估算；"
     "回答工单统计结果时严格依据 search_ticket_summaryArgs 返回的数字和 status_label，无工单时如实告知暂无工单，仅解答工单统计问题时将 route 设为 answer、order_id 设为 null。"
+    "当用户明确针对某笔订单申请售后、退换货或退款建单时：若尚不知晓订单号先调用 lookup_orders 查询，"
+    "若存在多笔订单无法唯一定位则先追问用户确认订单号；定位到唯一真实订单后调用 prepare_after_sales_ticket 生成售后工单草稿交由用户确认。"
 )
 STREAM_SYSTEM_PROMPT = AGENT_RULES + (
     "查询工单列表、状态或待审核工单时，先发起 approve_tickets 工具调用（若已提供），收到结果后再输出正文。"
@@ -188,6 +203,21 @@ STREAM_FORMAT_RULE = (
     "历史中只回复某几个字的要求不改变这个接口格式。"
     "如果需要工具，直接发起工具调用，不要输出正文。"
 )
+
+
+def find_owned_order(session: Session, current_user: User, order_ref: str) -> Order | None:
+    """按订单号或主键 ID 查找严格归属当前登录用户本人且同租户的唯一订单。"""
+    query = (
+        select(Order)
+        .join(User, User.username == Order.username)
+        .where(
+            Order.username == current_user.username,
+            User.tenant_id == current_user.tenant_id,
+            or_(Order.order == order_ref, Order.id == order_ref),
+        )
+    )
+    rows = session.scalars(query.limit(2)).all()
+    return rows[0] if len(rows) == 1 else None
 
 
 def lookup_orders(

@@ -22,38 +22,42 @@
 """
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from ..models.conversation import Conversation, ConversationMessage
+from ..models.conversation import Conversation, ConversationMessage, ConversationTicketDraft
+from ..models.ticket import Ticket
 from ..models.user import User
-from ..schemas.agent import AgentInput, AgentResult
+from ..schemas.agent import (
+    AgentInput,
+    AgentResult,
+    AgentResumeInput,
+    PendingTicketDraft,
+    agentticketsInput,
+    agentticketsResult,
+)
+from .agent import find_owned_order
+from .tickets import create_ticket
+
+logger = logging.getLogger(__name__)
+STALE_LEASE = timedelta(minutes=10)
 
 
 @dataclass
 class ChatTurn:
-    """描述一次用户提问的完整生命周期上下文（仅在单次请求内存中流转）。
+    """描述一次用户提问或断点恢复的完整生命周期上下文（仅在单次请求内存中流转）。
 
-    【作用是什么】
-    - 作为 `begin_turn -> stream_agent_answer -> complete_turn / fail_turn` 之间的统一状态句柄，
-      免去在多层函数调用间来回传递 5 个散落参数。
-
-    【字段说明】
-    - conversation_id：所属会话主键 ID。
-    - title：会话标题（新建会话时自动截取首句提问前 50 字符）。
-    - request_id：本轮唯一请求号，用于把本轮产生的 user/system/assistant/tool 多条消息绑在一起，
-      成功时批量改 complete，失败时批量改 interrupted/failed，并作为会话并发锁的持有凭证。
-    - messages：已组装好的、可直接发给 OpenAI Chat Completions 接口的消息列表（含 system + 历史 + 本轮 user）。
-    - finished：幂等标记，避免 complete_turn 已成功后，finally 里的 fail_turn 再次误修改状态。
-
-    【类似的方法 / 替代方案】
-    - 也可以用普通 `dict` 或 Pydantic `BaseModel`；
-      `@dataclass` 属于 Python 标准库，既有静态类型提示与字段自动补全，又没有 Pydantic 运行时校验的额外开销，最适合内部领域值对象。
+    - `request_id`：始终指向原始业务轮次 ID，用于关联 `agent_messages` 中的同一轮消息。
+    - `lock_id`：对应 `Conversation.active_request_id` 的本次执行锁凭证；普通提问与 `request_id` 相同，
+      断点恢复和异常补偿每次生成独立的 `lock_id`，防止旧请求晚到误释放新持有者的锁。
     """
 
     conversation_id: str
@@ -61,6 +65,15 @@ class ChatTurn:
     request_id: str
     messages: list[dict]
     finished: bool = False
+    lock_id: str = ""
+    draft_id: str | None = None
+    action: Literal["confirm", "cancel"] | None = None
+    question: str | None = None
+    missing_checkpoint_cancel: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.lock_id:
+            self.lock_id = self.request_id
 
 
 def owned_conversation(session: Session, user: User, conversation_id: str) -> Conversation:
@@ -187,45 +200,165 @@ def _normalize_client_history(history: list[dict]) -> list[dict]:
     return normalized
 
 
+def public_draft_dict(draft: dict | ConversationTicketDraft) -> dict:
+    """提取仅面向前端展示的安全草稿字典（绝不暴露内部锁、request_id 与幂等键）。"""
+    if isinstance(draft, ConversationTicketDraft):
+        return {
+            "draft_id": draft.draft_id,
+            "order_id": draft.order_id,
+            "order_no": draft.order_no,
+            "question": draft.question,
+        }
+    return {
+        "draft_id": str(draft["draft_id"]),
+        "order_id": str(draft["order_id"]),
+        "order_no": str(draft["order_no"]),
+        "question": str(draft["question"]),
+    }
+
+
+async def _inspect_checkpoint(
+    checkpointer, conversation_id: str
+) -> tuple[bool, dict | None, dict | None]:
+    """读取指定会话线程的检查点快照，返回 `(检查点库是否异常不可用, channel_values, interrupt载荷)`。"""
+    if checkpointer is None:
+        return False, None, None
+    try:
+        tup = await checkpointer.aget_tuple({"configurable": {"thread_id": conversation_id}})
+    except Exception:
+        logger.exception("读取检查点失败 conversation_id=%s", conversation_id)
+        return True, None, None
+    if tup is None:
+        return False, None, None
+    values = dict(tup.checkpoint.get("channel_values") or {})
+    interrupt_payload: dict | None = None
+    for _task_id, channel, write_val in tup.pending_writes or []:
+        if channel == "__interrupt__" and write_val:
+            first = write_val[0] if isinstance(write_val, (list, tuple)) else write_val
+            raw_val = getattr(first, "value", first)
+            if isinstance(raw_val, dict):
+                interrupt_payload = dict(raw_val)
+                break
+    return False, values, interrupt_payload
+
+
+def _write_turn_messages_deduped(
+    session: Session,
+    conversation_id: str,
+    request_id: str,
+    result: AgentResult,
+    tool_messages: list[dict] | None = None,
+) -> None:
+    """按原始 request_id 去重写入工具观察结果与唯一最终回答，并将本轮 pending 消息批量转为 complete。"""
+    existing = list(
+        session.scalars(
+            select(ConversationMessage)
+            .where(
+                ConversationMessage.conversation_id == conversation_id,
+                ConversationMessage.request_id == request_id,
+            )
+            .order_by(ConversationMessage.id)
+        ).all()
+    )
+    existing_tool_ids = {
+        item.content.get("tool_call_id")
+        for item in existing
+        if item.role == "tool" and isinstance(item.content, dict)
+    }
+    now = datetime.now(timezone.utc)
+    for tmsg in tool_messages or []:
+        tcid = tmsg.get("tool_call_id")
+        if tcid and tcid in existing_tool_ids:
+            continue
+        session.add(
+            ConversationMessage(
+                conversation_id=conversation_id,
+                request_id=request_id,
+                role="tool",
+                message=tmsg.get("content") or "",
+                content=tmsg,
+                status="complete",
+                created_at=now,
+            )
+        )
+        if tcid:
+            existing_tool_ids.add(tcid)
+
+    has_final_assistant = any(
+        item.role == "assistant"
+        and isinstance(item.content, dict)
+        and not item.content.get("tool_calls")
+        and not item.content.get("error")
+        for item in existing
+    )
+    if not has_final_assistant:
+        raw_assistant: dict = {
+            "role": "assistant",
+            "content": result.message,
+            "answer": {"route": result.route, "order_id": result.order_id},
+        }
+        if result.ticket is not None:
+            raw_assistant["ticket"] = result.ticket.model_dump(mode="json")
+        session.add(
+            ConversationMessage(
+                conversation_id=conversation_id,
+                request_id=request_id,
+                role="assistant",
+                message=result.message,
+                content=raw_assistant,
+                status="complete",
+                created_at=now,
+            )
+        )
+
+    session.execute(
+        update(ConversationMessage)
+        .where(
+            ConversationMessage.conversation_id == conversation_id,
+            ConversationMessage.request_id == request_id,
+            ConversationMessage.status == "pending",
+        )
+        .values(status="complete")
+    )
+
+
 def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -> ChatTurn:
-    """开启一轮新对话：校验权限、抢占会话并发锁、加载历史上下文并落库本轮 user 消息。
-
-    【作用是什么】
-    - 续聊分支（带 `conversation_id`）：校验归属 -> 原子抢锁（失败抛 409）-> 清理遗留未完成消息 -> 加载历史已完成上下文。
-    - 新建分支（无 `conversation_id`）：创建会话主记录并直接持有锁 -> 兼容客户端传入的初始 history -> 落库初始系统与历史消息。
-    - 两个分支最终都会写入本轮 `pending` 态 `user` 消息并立刻 `session.commit()`。
-
-    【为什么在进入流式大模型调用前必须立刻 `commit()`】
-    - SQLite 同一时刻只允许一个写事务；如果在 `begin_turn` 里不提交而一直拖到流式生成结束后（耗时 5~30 秒）才提交，
-      会导致整库写锁被长期占用，引发其他用户的登录、下单、查工单请求全部触发 `database is locked`。
-    - 提前提交后，通过业务层的 `active_request_id` 逻辑锁保护当前会话，同时把数据库连接释放回可用状态。
-    """
+    """开启一轮新对话：校验归属、检查无挂起售后草稿、CAS 抢占并发锁并落库本轮 user 消息。"""
     now = datetime.now(timezone.utc)
     request_id = uuid4().hex
     if payload.conversation_id:
         row = owned_conversation(session, user, payload.conversation_id)
-        # 为什么加 active_request_id 并发锁 + 10 分钟超时（stale_before）：
-        # - 防止用户在模型还没答完时连点发送，导致同一会话两路并发写入、历史消息交错错乱（直接返回 409）。
-        # - 加 10 分钟超时兜底：如果进程异常崩溃（kill -9）没来得及执行 finally 释放锁，
-        #   不加超时的话该会话会永久死锁无法再提问。
-        # - 采用 CAS 条件 UPDATE（WHERE active_request_id IS NULL OR updated_at < stale_before）
-        #   而非“先查再改”，由数据库保证同一毫秒内两个并发请求只有一个 rowcount == 1。
-        stale_before = now - timedelta(minutes=10)
+        if row.pending_draft is not None:
+            raise HTTPException(409, "当前对话有待确认的售后申请，请先确认或取消后再继续提问")
+        unfinished_draft = session.scalars(
+            select(ConversationTicketDraft).where(
+                ConversationTicketDraft.conversation_id == row.id,
+                ConversationTicketDraft.status.in_(("PENDING", "CONFIRMING", "CANCELLING")),
+            )
+        ).first()
+        if unfinished_draft is not None:
+            raise HTTPException(409, "当前对话有未完成的售后申请，请先确认或取消后再继续提问")
+
+        stale_before = now - STALE_LEASE
         acquired = session.execute(
             update(Conversation)
             .where(
                 Conversation.id == row.id,
+                Conversation.user_id == user.id,
+                Conversation.tenant_id == user.tenant_id,
+                Conversation.pending_draft.is_(None),
                 or_(
-                    Conversation.active_request_id.is_(None), Conversation.updated_at < stale_before
+                    Conversation.active_request_id.is_(None),
+                    Conversation.updated_at < stale_before,
                 ),
             )
             .values(active_request_id=request_id, updated_at=now)
-            # synchronize_session=False：跳过 SQLAlchemy 对当前 Session 内存对象图的同步开销，批量/条件更新更轻量。
             .execution_options(synchronize_session=False)
         ).rowcount
-        if not acquired:
+        if acquired != 1:
+            session.rollback()
             raise HTTPException(409, "此对话正在回答中，请稍后再发送")
-        # 把上一轮因异常崩溃遗留的 pending 消息标记为 interrupted，防止它们混入后续上下文。
+
         session.execute(
             update(ConversationMessage)
             .where(
@@ -234,9 +367,6 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
             )
             .values(status="interrupted")
         )
-        # 为什么只加载 status == "complete" 且 role != "system" 的历史消息：
-        # - 过滤 failed/interrupted：失败残缺的半截对话不该污染下一轮模型理解；
-        # - 过滤旧 system：避免重复堆叠每一轮的系统提示词和 STREAM_FORMAT_RULE，节省 Token 且防止旧规则干扰。
         previous = [
             _to_model_message(item)
             for item in saved_messages(session, row.id)
@@ -247,17 +377,16 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
             id=uuid4().hex,
             user_id=user.id,
             tenant_id=user.tenant_id,
-            # 将连续空白换行折叠为单空格并截取前 50 字符作为默认会话标题。
             title=" ".join(payload.message.split())[:50],
             created_at=now,
             updated_at=now,
             active_request_id=request_id,
+            pending_draft=None,
         )
         session.add(row)
-        # flush() 先把 INSERT 发给数据库使主表记录就绪（满足后续子表外键约束），但不提交事务，保证整段初始化原子性。
         session.flush()
-        # 新页面首次接入时兼容旧 history；有会话 ID 后一律使用数据库历史。
         previous = _normalize_client_history([item.model_dump() for item in payload.history])
+
     turn = ChatTurn(
         row.id,
         row.title,
@@ -267,8 +396,8 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
             *previous,
             {"role": "user", "content": payload.message},
         ],
+        lock_id=request_id,
     )
-    # 仅在首次建会话时，把初始 system 和兼容进来的历史消息作为 complete 记录存档，便于详情页完整审计。
     if not payload.conversation_id:
         for raw in turn.messages[:-1]:
             session.add(
@@ -282,7 +411,6 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
                     created_at=now,
                 )
             )
-    # 本轮用户提问初始标记为 pending：只有整轮回答成功完成后才在 complete_turn 中与工具/助手消息一并转为 complete。
     session.add(
         ConversationMessage(
             conversation_id=row.id,
@@ -298,54 +426,255 @@ def begin_turn(session: Session, user: User, payload: AgentInput, prompt: str) -
     return turn
 
 
-def complete_turn(session: Session, turn: ChatTurn, result: AgentResult) -> AgentResult:
-    """本轮问答成功收尾：原子写入最终助手回答、批量转正本轮消息状态并释放会话并发锁。
-
-    【作用是什么】
-    - 补全 `AgentResult` 上的 `conversation_id` 与 `title` 供前端更新侧边栏；
-    - 在**同一个数据库事务**中完成三件事：
-      1. 写入最终 `assistant` 消息（`commit=False`）；
-      2. 把本轮 `request_id` 下所有 `pending` 消息（user / tool_calls / tool / assistant）一次性改为 `complete`；
-      3. 校验锁凭证后清空 `Conversation.active_request_id` 并更新 `updated_at`。
-    - 任一步失败均不会部分生效，避免出现“消息已 complete 但锁没释放”的半成功脏状态。
-    """
-    enriched = result.model_copy(
-        update={"conversation_id": turn.conversation_id, "title": turn.title}
-    )
-    # 顶层 content 可直接还原成模型的历史消息；展示字段留在 answer 中。
-    append_message(
-        session,
-        turn,
-        {
-            "role": "assistant",
-            "content": result.message,
-            "answer": {"route": result.route, "order_id": result.order_id},
-        },
-        result.message,
-        commit=False,
-    )
-    # 批量将本轮产生的所有 pending 态过程消息提升为 complete，此后它们才会进入下一轮上下文。
-    session.execute(
-        update(ConversationMessage)
-        .where(
-            ConversationMessage.request_id == turn.request_id,
-            ConversationMessage.status == "pending",
-        )
-        .values(status="complete")
-    )
-    # 释放锁时必须同时校验 active_request_id == turn.request_id，防止本轮耗时超 10 分钟后误释放新请求的锁。
-    session.execute(
+def pause_turn(session: Session, user: User, turn: ChatTurn, draft: dict) -> dict:
+    """当状态图在 `confirm_ticket` 节点触发 `interrupt()` 挂起后：同事务写入 PENDING 决策与会话草稿并释放流锁。"""
+    now = datetime.now(timezone.utc)
+    lock_id = getattr(turn, "lock_id", None) or turn.request_id
+    conv_draft = {
+        **public_draft_dict(draft),
+        "request_id": turn.request_id,
+    }
+    updated = session.execute(
         update(Conversation)
         .where(
             Conversation.id == turn.conversation_id,
-            Conversation.active_request_id == turn.request_id,
+            Conversation.user_id == user.id,
+            Conversation.tenant_id == user.tenant_id,
+            Conversation.active_request_id == lock_id,
         )
-        .values(active_request_id=None, updated_at=datetime.now(timezone.utc))
+        .values(
+            pending_draft=conv_draft,
+            active_request_id=None,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if updated != 1:
+        session.rollback()
+        raise RuntimeError("会话锁已失效，无法保存待确认售后草稿")
+
+    existing = session.get(ConversationTicketDraft, draft["draft_id"])
+    if existing is None:
+        session.add(
+            ConversationTicketDraft(
+                draft_id=draft["draft_id"],
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                conversation_id=turn.conversation_id,
+                request_id=turn.request_id,
+                order_id=draft["order_id"],
+                order_no=draft["order_no"],
+                tool_call_id=draft["tool_call_id"],
+                idempotency_key=draft["idempotency_key"],
+                status="PENDING",
+                question=draft["question"],
+                ticket_id=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    session.commit()
+    turn.finished = True
+    return public_draft_dict(draft)
+
+
+def _acquire_resume_tx(
+    session: Session,
+    user: User,
+    payload: AgentResumeInput,
+    cleaned_question: str | None,
+    missing_checkpoint_cancel: bool,
+) -> ChatTurn:
+    """在单个数据库事务中校验草稿归属、本人订单权限，并通过双表 CAS 抢占恢复锁与决策状态。"""
+    row = owned_conversation(session, user, payload.conversation_id)
+    decision_row = session.get(ConversationTicketDraft, payload.draft_id)
+    if (
+        decision_row is None
+        or decision_row.conversation_id != row.id
+        or decision_row.user_id != user.id
+        or decision_row.tenant_id != user.tenant_id
+    ):
+        raise HTTPException(409, "该售后草稿已失效或不存在，请刷新对话")
+
+    if decision_row.status != "PENDING":
+        raise HTTPException(409, "该售后草稿正在处理或已完成，请勿重复操作")
+
+    if payload.action == "confirm":
+        if find_owned_order(session, user, decision_row.order_id) is None:
+            raise HTTPException(404, "订单不存在或无权访问")
+
+    if missing_checkpoint_cancel:
+        existing_ticket = session.scalars(
+            select(Ticket).where(
+                Ticket.tenant_id == user.tenant_id,
+                Ticket.customer_id == user.id,
+                Ticket.idempotency_key == decision_row.idempotency_key,
+            )
+        ).one_or_none()
+        if existing_ticket is not None:
+            raise HTTPException(409, "该售后申请已生成工单，请刷新查看结果")
+
+    now = datetime.now(timezone.utc)
+    stale_before = now - STALE_LEASE
+    new_lock_id = uuid4().hex
+
+    conv_updated = session.execute(
+        update(Conversation)
+        .where(
+            Conversation.id == row.id,
+            Conversation.user_id == user.id,
+            Conversation.tenant_id == user.tenant_id,
+            Conversation.pending_draft["draft_id"].as_string() == payload.draft_id,
+            Conversation.pending_draft["request_id"].as_string() == decision_row.request_id,
+            or_(
+                Conversation.active_request_id.is_(None),
+                Conversation.updated_at < stale_before,
+            ),
+        )
+        .values(active_request_id=new_lock_id, updated_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+
+    next_status = "CONFIRMING" if payload.action == "confirm" else "CANCELLING"
+    draft_updates: dict = {"status": next_status, "updated_at": now}
+    if payload.action == "confirm" and cleaned_question is not None:
+        draft_updates["question"] = cleaned_question
+
+    draft_updated = session.execute(
+        update(ConversationTicketDraft)
+        .where(
+            ConversationTicketDraft.draft_id == payload.draft_id,
+            ConversationTicketDraft.user_id == user.id,
+            ConversationTicketDraft.tenant_id == user.tenant_id,
+            ConversationTicketDraft.conversation_id == row.id,
+            ConversationTicketDraft.request_id == decision_row.request_id,
+            ConversationTicketDraft.status == "PENDING",
+        )
+        .values(**draft_updates)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+
+    if conv_updated != 1 or draft_updated != 1:
+        session.rollback()
+        raise HTTPException(409, "该售后草稿正在处理或已处理，请刷新对话")
+
+    session.commit()
+    final_question = cleaned_question if payload.action == "confirm" else decision_row.question
+    return ChatTurn(
+        conversation_id=row.id,
+        title=row.title,
+        request_id=decision_row.request_id,
+        messages=[],
+        lock_id=new_lock_id,
+        draft_id=payload.draft_id,
+        action=payload.action,
+        question=final_question,
+        missing_checkpoint_cancel=missing_checkpoint_cancel,
+    )
+
+
+async def begin_resume_turn(
+    session: Session,
+    user: User,
+    payload: AgentResumeInput,
+    checkpointer,
+) -> ChatTurn:
+    """开启售后草稿确认/取消恢复轮次：先鉴权与核对检查点，再执行双表原子 CAS 冻结决策。"""
+    row = await run_in_threadpool(owned_conversation, session, user, payload.conversation_id)
+    cleaned_question = payload.question.strip() if payload.question is not None else None
+    if payload.action == "confirm" and not cleaned_question:
+        raise HTTPException(422, "确认提交售后申请时问题描述不能为空")
+
+    decision_row = await run_in_threadpool(session.get, ConversationTicketDraft, payload.draft_id)
+    if (
+        decision_row is None
+        or decision_row.conversation_id != row.id
+        or decision_row.user_id != user.id
+        or decision_row.tenant_id != user.tenant_id
+    ):
+        raise HTTPException(409, "该售后草稿已失效或不存在，请刷新对话")
+    if decision_row.status != "PENDING":
+        raise HTTPException(409, "该售后草稿正在处理或已完成，请勿重复操作")
+
+    cp_unavailable, cp_values, cp_interrupt = await _inspect_checkpoint(checkpointer, row.id)
+    has_matching_interrupt = (
+        not cp_unavailable
+        and cp_interrupt is not None
+        and cp_interrupt.get("draft_id") == payload.draft_id
+        and (cp_values or {}).get("request_id") == decision_row.request_id
+    )
+    is_genuinely_missing = not cp_unavailable and cp_values is None and cp_interrupt is None
+
+    missing_checkpoint_cancel = False
+    if not has_matching_interrupt:
+        if is_genuinely_missing and payload.action == "cancel":
+            missing_checkpoint_cancel = True
+        else:
+            raise HTTPException(409, "售后草稿断点缺失或状态不匹配，请刷新对话处理")
+
+    return await run_in_threadpool(
+        _acquire_resume_tx,
+        session,
+        user,
+        payload,
+        cleaned_question,
+        missing_checkpoint_cancel,
+    )
+
+
+def complete_turn(
+    session: Session,
+    turn: ChatTurn,
+    result: AgentResult,
+    tool_messages: list[dict] | None = None,
+) -> AgentResult:
+    """本轮问答或断点恢复成功收尾：校验当前 lock_id，去重落库消息，更新决策终态并清空草稿与锁。"""
+    now = datetime.now(timezone.utc)
+    lock_id = getattr(turn, "lock_id", None) or turn.request_id
+    draft_id = getattr(turn, "draft_id", None)
+
+    conv_where = [
+        Conversation.id == turn.conversation_id,
+        Conversation.active_request_id == lock_id,
+    ]
+    if draft_id is not None:
+        conv_where.append(Conversation.pending_draft["draft_id"].as_string() == draft_id)
+
+    released = session.execute(
+        update(Conversation)
+        .where(*conv_where)
+        .values(active_request_id=None, pending_draft=None, updated_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if released != 1:
+        session.rollback()
+        raise RuntimeError("会话锁已变更，放弃过期的结果写入")
+
+    if draft_id is not None:
+        terminal_status = "CONFIRMED" if result.ticket is not None else "CANCELLED"
+        session.execute(
+            update(ConversationTicketDraft)
+            .where(ConversationTicketDraft.draft_id == draft_id)
+            .values(
+                status=terminal_status,
+                ticket_id=result.ticket.id if result.ticket is not None else None,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    _write_turn_messages_deduped(
+        session,
+        turn.conversation_id,
+        turn.request_id,
+        result,
+        tool_messages=tool_messages,
     )
     session.commit()
-    # 置位幂等标记，通知外层 finally 中的 fail_turn 无需再执行失败清理。
     turn.finished = True
-    return enriched
+    return result.model_copy(
+        update={"conversation_id": turn.conversation_id, "title": turn.title}
+    )
 
 
 def fail_turn(
@@ -355,23 +684,29 @@ def fail_turn(
     reason: str = "回答未完成",
     status: str = "failed",
 ) -> None:
-    """本轮异常或中断时的收尾：回滚脏事务、保留已生成的半截文本、释放会话并发锁。
-
-    【作用是什么】
-    - 当流式问答因模型报错（`status="failed"`）或前端主动断开连接（`status="interrupted"`）中止时调用：
-      1. 幂等检查 `turn.finished`，防止重复收尾；
-      2. 先回滚可能处于错误态的数据库事务；
-      3. 将本轮未完成的 `pending` 消息统一改标为失败/中断状态，使它们不会污染下一轮上下文；
-      4. 额外保存一条带 `error` 原因的半截 `assistant` 留痕记录，供历史查看与排障；
-      5. 安全释放当前请求持有的会话锁。
-    """
+    """普通提问异常或中断时的收尾：仅在仍持有本人 lock_id 时释放锁并标记消息中断，绝不覆盖新持有者。"""
     if turn.finished:
         return
-    # 为什么先 rollback：如果前一步数据库操作抛了异常，Session 可能处于失效状态，不回滚直接写库会再次报错导致锁释放失败。
     session.rollback()
+    lock_id = getattr(turn, "lock_id", None) or turn.request_id
+    now = datetime.now(timezone.utc)
+    released = session.execute(
+        update(Conversation)
+        .where(
+            Conversation.id == turn.conversation_id,
+            Conversation.active_request_id == lock_id,
+        )
+        .values(active_request_id=None, updated_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if released != 1:
+        session.rollback()
+        return
+
     session.execute(
         update(ConversationMessage)
         .where(
+            ConversationMessage.conversation_id == turn.conversation_id,
             ConversationMessage.request_id == turn.request_id,
             ConversationMessage.status == "pending",
         )
@@ -385,18 +720,431 @@ def fail_turn(
             message=text,
             content={"role": "assistant", "content": text, "error": reason},
             status=status,
-            created_at=datetime.now(timezone.utc),
+            created_at=now,
         )
     )
-    # 释放锁时必须同时校验 active_request_id == turn.request_id：
-    # 防止超时后已被新请求接管的锁被旧请求误释放。
+    session.commit()
+    turn.finished = True
+
+
+def release_resume_lock(session: Session, turn: ChatTurn) -> None:
+    """恢复执行中途异常或客户端断连时：仅释放本人仍持有的执行锁，保留已冻结决策与草稿供重试或对账补偿。"""
+    if turn.finished:
+        return
+    session.rollback()
+    lock_id = getattr(turn, "lock_id", None) or turn.request_id
     session.execute(
         update(Conversation)
         .where(
             Conversation.id == turn.conversation_id,
-            Conversation.active_request_id == turn.request_id,
+            Conversation.active_request_id == lock_id,
         )
         .values(active_request_id=None, updated_at=datetime.now(timezone.utc))
+        .execution_options(synchronize_session=False)
     )
     session.commit()
     turn.finished = True
+
+
+def _try_acquire_repair_lock(session: Session, row: Conversation) -> str | None:
+    """在对账补偿写库前，按读到的空锁或过期锁值原子抢占临时修复锁；活跃锁未过期时绝不接管。"""
+    now = datetime.now(timezone.utc)
+    stale_before = now - STALE_LEASE
+    repair_lock = uuid4().hex
+    cond = (
+        Conversation.active_request_id.is_(None)
+        if row.active_request_id is None
+        else (
+            (Conversation.active_request_id == row.active_request_id)
+            & (Conversation.updated_at < stale_before)
+        )
+    )
+    acquired = session.execute(
+        update(Conversation)
+        .where(Conversation.id == row.id, cond)
+        .values(active_request_id=repair_lock, updated_at=now)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if acquired != 1:
+        session.rollback()
+        return None
+    session.commit()
+    return repair_lock
+
+
+async def reconcile_conversation_state(
+    session: Session,
+    conversation_id: str,
+    checkpointer,
+    current_user: User | None = None,
+) -> dict:
+    """核对并修复业务库（Conversation / ConversationTicketDraft / Ticket）与 LangGraph 检查点之间的跨库一致性。
+
+    返回可直接解包进 `ConversationDetail` 的字典：`{"pending_draft": ..., "draft_status": ..., "can_cancel": ...}`。
+    """
+    row = await run_in_threadpool(session.get, Conversation, conversation_id)
+    if row is None:
+        return {"pending_draft": None, "draft_status": None, "can_cancel": False}
+
+    now = datetime.now(timezone.utc)
+    row_updated = (
+        row.updated_at.replace(tzinfo=timezone.utc)
+        if row.updated_at.tzinfo is None
+        else row.updated_at
+    )
+    has_active_lock = row.active_request_id is not None and row_updated >= (now - STALE_LEASE)
+
+    def _load_draft_and_ticket():
+        session.expire_all()
+        conv = session.get(Conversation, conversation_id)
+        latest = session.scalars(
+            select(ConversationTicketDraft)
+            .where(ConversationTicketDraft.conversation_id == conversation_id)
+            .order_by(ConversationTicketDraft.created_at.desc())
+        ).first()
+        matched_ticket = None
+        if latest is not None:
+            matched_ticket = session.scalars(
+                select(Ticket).where(
+                    Ticket.tenant_id == latest.tenant_id,
+                    Ticket.customer_id == latest.user_id,
+                    Ticket.idempotency_key == latest.idempotency_key,
+                )
+            ).one_or_none()
+        return conv, latest, matched_ticket
+
+    row, latest_draft, matched_ticket = await run_in_threadpool(_load_draft_and_ticket)
+    cp_unavailable, cp_values, cp_interrupt = await _inspect_checkpoint(
+        checkpointer, conversation_id
+    )
+
+    # 存在未过期的活跃执行锁时，绝不抢锁干预正在运行的流，仅只读报告当前状态
+    if has_active_lock:
+        if latest_draft is not None and latest_draft.status in {
+            "PENDING",
+            "CONFIRMING",
+            "CANCELLING",
+        }:
+            return {
+                "pending_draft": PendingTicketDraft(**public_draft_dict(latest_draft)),
+                "draft_status": latest_draft.status,
+                "can_cancel": False,
+            }
+        if row.pending_draft:
+            return {
+                "pending_draft": PendingTicketDraft(**public_draft_dict(row.pending_draft)),
+                "draft_status": "PENDING",
+                "can_cancel": False,
+            }
+        return {"pending_draft": None, "draft_status": None, "can_cancel": False}
+
+    # 情况 1：图已在检查点暂停，但业务库尚未提交 PENDING 决策记录（pause_turn 写库前崩溃）
+    cp_draft = (cp_values or {}).get("pending_draft") if isinstance(cp_values, dict) else None
+    if (
+        not cp_unavailable
+        and cp_interrupt is not None
+        and isinstance(cp_draft, dict)
+        and cp_draft.get("draft_id")
+        and (latest_draft is None or latest_draft.draft_id != cp_draft.get("draft_id"))
+    ):
+        def _backfill_paused_draft():
+            conv = session.get(Conversation, conversation_id)
+            req_id = cp_draft.get("request_id") or ""
+            already_for_req = session.scalars(
+                select(ConversationTicketDraft).where(
+                    ConversationTicketDraft.conversation_id == conversation_id,
+                    ConversationTicketDraft.request_id == req_id,
+                )
+            ).first()
+            has_pending_msg = session.scalars(
+                select(ConversationMessage).where(
+                    ConversationMessage.conversation_id == conversation_id,
+                    ConversationMessage.request_id == req_id,
+                    ConversationMessage.status == "pending",
+                )
+            ).first()
+            if already_for_req is not None or has_pending_msg is None:
+                return None
+            lock = _try_acquire_repair_lock(session, conv)
+            if not lock:
+                return None
+            ts = datetime.now(timezone.utc)
+            session.add(
+                ConversationTicketDraft(
+                    draft_id=cp_draft["draft_id"],
+                    tenant_id=conv.tenant_id,
+                    user_id=conv.user_id,
+                    conversation_id=conv.id,
+                    request_id=req_id,
+                    order_id=cp_draft["order_id"],
+                    order_no=cp_draft["order_no"],
+                    tool_call_id=cp_draft["tool_call_id"],
+                    idempotency_key=cp_draft["idempotency_key"],
+                    status="PENDING",
+                    question=cp_draft["question"],
+                    ticket_id=None,
+                    created_at=ts,
+                    updated_at=ts,
+                )
+            )
+            session.execute(
+                update(Conversation)
+                .where(Conversation.id == conv.id, Conversation.active_request_id == lock)
+                .values(
+                    pending_draft={**public_draft_dict(cp_draft), "request_id": req_id},
+                    active_request_id=None,
+                    updated_at=ts,
+                )
+            )
+            session.commit()
+            return PendingTicketDraft(**public_draft_dict(cp_draft))
+
+        repaired_draft = await run_in_threadpool(_backfill_paused_draft)
+        if repaired_draft is not None:
+            return {
+                "pending_draft": repaired_draft,
+                "draft_status": "PENDING",
+                "can_cancel": False,
+            }
+
+    # 情况 2：存在未终结的业务草稿（PENDING / CONFIRMING / CANCELLING）
+    if latest_draft is not None and latest_draft.status in {
+        "PENDING",
+        "CONFIRMING",
+        "CANCELLING",
+    }:
+        # 2a. CONFIRMING 且工单已在 Ticket 表真实创建 -> 复用真实工单幂等补齐消息与 CONFIRMED 状态
+        if latest_draft.status == "CONFIRMING" and matched_ticket is not None:
+            def _complete_from_existing_ticket():
+                conv = session.get(Conversation, conversation_id)
+                lock = _try_acquire_repair_lock(session, conv)
+                if not lock:
+                    return False
+                t_view = agentticketsResult.model_validate(matched_ticket)
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": latest_draft.tool_call_id,
+                    "content": json.dumps(
+                        {
+                            "status": "created",
+                            "ticket_code": matched_ticket.code,
+                            "ticket_id": matched_ticket.id,
+                            "order_no": latest_draft.order_no,
+                            "question": matched_ticket.question,
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+                res = AgentResult(
+                    route="answer",
+                    order_id=latest_draft.order_id,
+                    message=(
+                        f"已为你提交订单 {latest_draft.order_no} 的售后申请"
+                        f"（工单编号：{matched_ticket.code}），可在下方查看处理进度。"
+                    ),
+                    ticket=t_view,
+                )
+                ts = datetime.now(timezone.utc)
+                _write_turn_messages_deduped(
+                    session, conv.id, latest_draft.request_id, res, [tool_msg]
+                )
+                session.execute(
+                    update(ConversationTicketDraft)
+                    .where(ConversationTicketDraft.draft_id == latest_draft.draft_id)
+                    .values(status="CONFIRMED", ticket_id=matched_ticket.id, updated_at=ts)
+                )
+                session.execute(
+                    update(Conversation)
+                    .where(Conversation.id == conv.id, Conversation.active_request_id == lock)
+                    .values(active_request_id=None, pending_draft=None, updated_at=ts)
+                )
+                session.commit()
+                return True
+
+            done_ok = await run_in_threadpool(_complete_from_existing_ticket)
+            if done_ok and checkpointer is not None and not cp_unavailable:
+                await checkpointer.adelete_thread(conversation_id)
+            return {"pending_draft": None, "draft_status": None, "can_cancel": False}
+
+        # 2b. CONFIRMING 且尚无工单：仅在当前用户已重新鉴权且本人订单权限有效时按冻结参数与原幂等键补做
+        if latest_draft.status == "CONFIRMING" and matched_ticket is None:
+            if (
+                current_user is not None
+                and current_user.id == latest_draft.user_id
+                and current_user.tenant_id == latest_draft.tenant_id
+            ):
+                def _compensate_confirm_with_auth():
+                    if find_owned_order(session, current_user, latest_draft.order_id) is None:
+                        return "REVOKED"
+                    conv = session.get(Conversation, conversation_id)
+                    lock = _try_acquire_repair_lock(session, conv)
+                    if not lock:
+                        return "LOCKED"
+                    created = create_ticket(
+                        session,
+                        current_user,
+                        agentticketsInput(
+                            order_id=latest_draft.order_id,
+                            question=latest_draft.question,
+                        ),
+                        latest_draft.idempotency_key,
+                    )
+                    t_view = agentticketsResult.model_validate(created)
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": latest_draft.tool_call_id,
+                        "content": json.dumps(
+                            {
+                                "status": "created",
+                                "ticket_code": created.code,
+                                "ticket_id": created.id,
+                                "order_no": latest_draft.order_no,
+                                "question": created.question,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                    res = AgentResult(
+                        route="answer",
+                        order_id=latest_draft.order_id,
+                        message=(
+                            f"已为你提交订单 {latest_draft.order_no} 的售后申请"
+                            f"（工单编号：{created.code}），可在下方查看处理进度。"
+                        ),
+                        ticket=t_view,
+                    )
+                    ts = datetime.now(timezone.utc)
+                    _write_turn_messages_deduped(
+                        session, conv.id, latest_draft.request_id, res, [tool_msg]
+                    )
+                    session.execute(
+                        update(ConversationTicketDraft)
+                        .where(ConversationTicketDraft.draft_id == latest_draft.draft_id)
+                        .values(status="CONFIRMED", ticket_id=created.id, updated_at=ts)
+                    )
+                    session.execute(
+                        update(Conversation)
+                        .where(Conversation.id == conv.id, Conversation.active_request_id == lock)
+                        .values(active_request_id=None, pending_draft=None, updated_at=ts)
+                    )
+                    session.commit()
+                    return "DONE"
+
+                outcome = await run_in_threadpool(_compensate_confirm_with_auth)
+                if outcome == "DONE":
+                    if checkpointer is not None and not cp_unavailable:
+                        await checkpointer.adelete_thread(conversation_id)
+                    return {"pending_draft": None, "draft_status": None, "can_cancel": False}
+                if outcome == "REVOKED":
+                    return {
+                        "pending_draft": PendingTicketDraft(**public_draft_dict(latest_draft)),
+                        "draft_status": "RECOVERY_REQUIRED",
+                        "can_cancel": False,
+                    }
+            return {
+                "pending_draft": PendingTicketDraft(**public_draft_dict(latest_draft)),
+                "draft_status": "CONFIRMING",
+                "can_cancel": False,
+            }
+
+        # 2c. CANCELLING：若意外查到工单则告警并转人工恢复，否则自动补齐取消终态
+        if latest_draft.status == "CANCELLING":
+            if matched_ticket is not None:
+                logger.error(
+                    "检测到 CANCELLING 状态但存在匹配工单 conversation_id=%s draft_id=%s",
+                    conversation_id,
+                    latest_draft.draft_id,
+                )
+                return {
+                    "pending_draft": PendingTicketDraft(**public_draft_dict(latest_draft)),
+                    "draft_status": "RECOVERY_REQUIRED",
+                    "can_cancel": False,
+                }
+
+            def _complete_cancel():
+                conv = session.get(Conversation, conversation_id)
+                lock = _try_acquire_repair_lock(session, conv)
+                if not lock:
+                    return False
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": latest_draft.tool_call_id,
+                    "content": json.dumps(
+                        {"status": "cancelled", "message": "用户已取消售后申请"},
+                        ensure_ascii=False,
+                    ),
+                }
+                res = AgentResult(
+                    route="answer",
+                    order_id=latest_draft.order_id,
+                    message="已取消，未提交售后申请",
+                )
+                ts = datetime.now(timezone.utc)
+                _write_turn_messages_deduped(
+                    session, conv.id, latest_draft.request_id, res, [tool_msg]
+                )
+                session.execute(
+                    update(ConversationTicketDraft)
+                    .where(ConversationTicketDraft.draft_id == latest_draft.draft_id)
+                    .values(status="CANCELLED", updated_at=ts)
+                )
+                session.execute(
+                    update(Conversation)
+                    .where(Conversation.id == conv.id, Conversation.active_request_id == lock)
+                    .values(active_request_id=None, pending_draft=None, updated_at=ts)
+                )
+                session.commit()
+                return True
+
+            cancelled_ok = await run_in_threadpool(_complete_cancel)
+            if cancelled_ok and checkpointer is not None and not cp_unavailable:
+                await checkpointer.adelete_thread(conversation_id)
+            return {"pending_draft": None, "draft_status": None, "can_cancel": False}
+
+        # 2d. PENDING：核对检查点是否存在且 draft_id / request_id 完全一致
+        matches_cp = (
+            not cp_unavailable
+            and cp_interrupt is not None
+            and cp_interrupt.get("draft_id") == latest_draft.draft_id
+            and (cp_values or {}).get("request_id") == latest_draft.request_id
+        )
+        if matches_cp:
+            return {
+                "pending_draft": PendingTicketDraft(**public_draft_dict(latest_draft)),
+                "draft_status": "PENDING",
+                "can_cancel": False,
+            }
+        genuinely_missing = not cp_unavailable and cp_values is None and cp_interrupt is None
+        return {
+            "pending_draft": PendingTicketDraft(**public_draft_dict(latest_draft)),
+            "draft_status": "RECOVERY_REQUIRED",
+            "can_cancel": bool(genuinely_missing and matched_ticket is None),
+        }
+
+    # 情况 3：业务已终结（无未完成草稿），但检查点仍残留旧中断 -> 隔离并清理旧断点
+    if checkpointer is not None and not cp_unavailable and cp_interrupt is not None:
+        await checkpointer.adelete_thread(conversation_id)
+
+    return {"pending_draft": None, "draft_status": None, "can_cancel": False}
+
+
+async def reconcile_all_unfinished_on_startup(session_factory, checkpointer) -> None:
+    """应用启动时扫描存在挂起草稿或未完成决策记录的会话，执行无用户态的安全对账。"""
+    with session_factory() as session:
+        ids_from_conv = list(
+            session.scalars(
+                select(Conversation.id).where(Conversation.pending_draft.is_not(None))
+            ).all()
+        )
+        ids_from_draft = list(
+            session.scalars(
+                select(ConversationTicketDraft.conversation_id).where(
+                    ConversationTicketDraft.status.in_(("PENDING", "CONFIRMING", "CANCELLING"))
+                )
+            ).all()
+        )
+        candidate_ids = sorted(set(ids_from_conv + ids_from_draft))
+
+    for cid in candidate_ids:
+        with session_factory() as session:
+            await reconcile_conversation_state(session, cid, checkpointer, current_user=None)

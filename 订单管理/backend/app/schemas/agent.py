@@ -22,7 +22,14 @@
 from datetime import datetime, timezone
 from typing import Annotated, Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 # 限制单条聊天文本去首尾空白且长度在 1~2000 字：
 # - 解决空消息或超长恶意输入撑爆上下文窗口/Token 费用的问题；
@@ -92,6 +99,7 @@ class AgentResult(BaseModel):
     # 以下两个字段由后端 complete_turn 回填，前端据此把新会话加入侧边栏并记住当前会话 ID。
     conversation_id: str | None = None
     title: str | None = None
+    ticket: "agentticketsResult | None" = None
 
 
 class StreamAnswerMetadata(BaseModel):
@@ -173,6 +181,37 @@ class SavedChatMessage(BaseModel):
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
+DraftStatus = Literal["PENDING", "CONFIRMING", "CANCELLING", "RECOVERY_REQUIRED"]
+
+
+class PendingTicketDraft(BaseModel):
+    """返回给前端与回复确认卡片的售后工单草稿（不暴漏内部锁与幂等键）"""
+
+    model_config = ConfigDict(extra="forbid")
+    draft_id: str
+    order_id: str
+    order_no: str
+    question: str
+
+
+class AgentResumeInput(BaseModel):
+    """人工确认或取消售后工单草稿的回复请求入参（不接受前端传order_id）"""
+
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
+    ]
+    draft_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    action: Literal["confirm", "cancel"]
+    question: ChatText | None = None
+
+    @model_validator(mode="after")
+    def check_confirm_question(self) -> "AgentResumeInput":
+        if self.action == "confirm" and self.question is None:
+            raise ValueError("确认提交售后申请时问题描述不能为空")
+        return self
+
+
 class ConversationDetail(ConversationSummary):
     """单个会话详情响应模型：继承 `ConversationSummary` 并附带按序排列的消息明细列表。
 
@@ -182,6 +221,9 @@ class ConversationDetail(ConversationSummary):
     """
 
     messages: list[SavedChatMessage]
+    pending_draft: PendingTicketDraft | None = None
+    draft_status: DraftStatus | None = None
+    can_cancel: bool = False
 
 
 class DashorderArgs(BaseModel):
@@ -311,6 +353,9 @@ class agentticketsResult(BaseModel):
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
+AgentResult.model_rebuild()
+
+
 class approveInput(BaseModel):
     """管理员审批（通过/驳回）工单的请求入参模型。
 
@@ -370,18 +415,36 @@ class Search_ticket_summaryArgs(BaseModel):
     )
 
 
-class AgentGraphState(TypedDict, total=False):
-    """流式问答 LangGraph 状态图（`model ↔ tools`）在节点与条件边之间流转的状态字典。
+class PrepareAfterSalesArgs(BaseModel):
+    """生成售后工单待确认草稿的工具入参；订单归属由后端强制按当前登录用户核实。"""
 
-    - `rounds`: 当前已执行的模型推理轮数（上限为 `MAX_AGENT_TURNS`）。
-    - `tool_calls`: 当前轮次模型请求调用的工具列表；为空表示无需再调工具。
-    - `answering_tickets`: 本轮是否刚获取过工单数据（为 `True` 时下一轮切换为 JSON Mode 收敛回答）。
-    - `result`: 经 `StreamAnswerParser` 校验通过的终态结构化回答。
-    - `disconnected`: 客户端是否已断开 SSE 连接（为 `True` 时条件边立即提前终止图循环）。
-    """
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+
+    order_ref: str = Field(
+        min_length=1,
+        max_length=64,
+        description=(
+            "用户要申请售后的真实订单号（如 NO-001）或订单 ID。"
+            "若尚不确定具体是哪笔订单，必须先调用 lookup_orders 查询或向用户追问确认，禁止猜测订单号。"
+        ),
+        examples=["NO-001"],
+    )
+    question: str = Field(
+        min_length=1,
+        max_length=2000,
+        description="为用户归纳好的售后问题描述草稿（1~2000字），将展示在确认卡片上供用户核对或微调。",
+    )
+
+
+class AgentGraphState(TypedDict, total=False):
+    """流式问答与断点恢复 LangGraph 状态图（纯 JSON 可序列化）。"""
 
     rounds: int
+    request_id: str
+    messages: list[dict]
+    visible_ids: list[str]
     tool_calls: list[dict]
     answering_tickets: bool
-    result: AgentResult
+    pending_draft: dict | None
+    result: AgentResult | None
     disconnected: bool

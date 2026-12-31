@@ -25,6 +25,7 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -36,6 +37,7 @@ from .core.rate_limit import SlidingwindowLimiter
 from .core.security import hash_password
 from .db import Base, build_engine
 from .models.user import User
+from .services.conversations import reconcile_all_unfinished_on_startup
 
 # 挂载到 "uvicorn.error" 命名空间的子日志器：
 # 【作用是什么】复用 Uvicorn 已配置好的终端日志 Handler 与日志级别，输出带 request_id 的请求日志与异常栈。
@@ -115,19 +117,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 elif exists.role == "custormer":
                     # 修复早期演示账号的拼写，避免登录响应的角色校验失败。
                     exists.role = "customer"
+
+                # 已有演示库也要独立检查 super，避免因 customer 已存在而跳过。
+                if session.scalar(select(User.id).where(User.username == "super")) is None:
+                    session.add(
+                        User(
+                            id="u-super-01",
+                            username="super",
+                            password=hash_password("123456"),
+                            name="超级管理员李总",
+                            role="admin",
+                            tenant_id="shop_01",
+                        )
+                    )
         # 客户端初始化不会产生模型请求。配置不齐全时保持 None，业务接口自行处理。
+        # client = create_async_openai_client(settings) if settings.model_configured else None
+        # app.state.llm_client = client
+        # try:
+        #     # 将控制权交回 FastAPI/Uvicorn 开始接收并处理 HTTP 请求
+        #     yield
+        # finally:
+        #     try:
+        #         if client is not None:
+        #             await client.close()
+        #     finally:
+        #         # 即使模型客户端关闭失败，也必须释放数据库连接池。
+        #         engine.dispose()
         client = create_async_openai_client(settings) if settings.model_configured else None
         app.state.llm_client = client
         try:
-            # 将控制权交回 FastAPI/Uvicorn 开始接收并处理 HTTP 请求
-            yield
+            async with AsyncSqliteSaver.from_conn_string(
+                settings.resolved_checkpoint_path
+            ) as checkpointer:
+                await checkpointer.setup()
+                app.state.checkpointer = checkpointer
+                await reconcile_all_unfinished_on_startup(app.state.sessions, checkpointer)
+                try:
+                    yield
+                finally:
+                    if client is not None:
+                        await client.close()
         finally:
-            try:
-                if client is not None:
-                    await client.close()
-            finally:
-                # 即使模型客户端关闭失败，也必须释放数据库连接池。
-                engine.dispose()
+            engine.dispose()
 
     app = FastAPI(
         title=settings.app_name,

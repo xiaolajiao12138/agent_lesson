@@ -41,23 +41,33 @@
 """
 
 import json
-import logging
 import re
-from asyncio import Event
+from asyncio import CancelledError, Event
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Literal
+from uuid import uuid4
 
 from anyio import CancelScope
 from fastapi import Request
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import StreamWriter
+from langgraph.types import Command, StreamWriter, interrupt
 from openai import OpenAIError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from .agent_trace import AgentTrace
+from ..models.conversation import ConversationTicketDraft
 from ..models.user import User
-from ..schemas.agent import AgentGraphState, AgentInput, AgentResult
+from ..schemas.agent import (
+    AgentGraphState,
+    AgentInput,
+    AgentResult,
+    AgentResumeInput,
+    PrepareAfterSalesArgs,
+    agentticketsInput,
+    agentticketsResult,
+)
 from .agent import (
     MAX_AGENT_TURNS,
     ORDER_TOOL,
@@ -65,12 +75,20 @@ from .agent import (
     STREAM_SYSTEM_PROMPT,
     approve_tickets,
     execute_order_tool,
+    find_owned_order,
     lookup_orders,
 )
-from .conversations import ChatTurn, append_message, complete_turn, fail_turn
+from .conversations import (
+    ChatTurn,
+    append_message,
+    complete_turn,
+    fail_turn,
+    pause_turn,
+    release_resume_lock,
+)
 from .json_stream import StreamAnswerParser
+from .tickets import create_ticket
 
-logger = logging.getLogger(__name__)
 
 # 订单列表白名单
 _ORDER_LIST_RE = re.compile(
@@ -200,18 +218,26 @@ def route_after_model(state: AgentGraphState) -> Literal["tools", "__end__"]:
     return "tools"
 
 
-def route_after_tools(state: AgentGraphState) -> Literal["model", "__end__"]:
-    """工具节点执行后的条件边路由：客户端断线则提前结束，否则回到模型节点继续下一轮推理。"""
+def route_after_tools(state: AgentGraphState) -> Literal["model", "confirm_ticket", "__end__"]:
+    """工具节点执行后的条件边路由：断线提前结束；生成了售后草稿则进入人工确认节点；否则回到模型节点。"""
     if state.get("disconnected"):
         return END
+    if state.get("pending_draft"):
+        return "confirm_ticket"
     return "model"
 
 
-def build_agent_graph(model_node, tool_node):
-    """构建并编译 `START -> model ↔ tools -> END` 的多轮 ReAct 状态图。"""
+def build_agent_graph(model_node, tool_node, confirm_ticket_node=None, checkpointer=None):
+    """构建并编译 `START -> model ↔ tools -> (confirm_ticket) -> END` 的多轮状态图。"""
     builder = StateGraph(AgentGraphState)
     builder.add_node("model", model_node)
     builder.add_node("tools", tool_node)
+    if confirm_ticket_node is not None:
+        builder.add_node("confirm_ticket", confirm_ticket_node)
+        builder.add_edge("confirm_ticket", END)
+        tools_mapping = {"model": "model", "confirm_ticket": "confirm_ticket", END: END}
+    else:
+        tools_mapping = {"model": "model", END: END}
     builder.add_edge(START, "model")
     builder.add_conditional_edges(
         "model",
@@ -221,9 +247,9 @@ def build_agent_graph(model_node, tool_node):
     builder.add_conditional_edges(
         "tools",
         route_after_tools,
-        {"model": "model", END: END},
+        tools_mapping,
     )
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
 async def stream_agent_answer(
@@ -278,8 +304,8 @@ async def stream_agent_answer(
     # 如果生成中途用户断连或上游报错，finally 块会把 partial_text 写入数据库，
     # 避免用户明明在屏幕上看到了半段回答、刷新页面后却凭空消失。
     partial_text = ""
-    # 记录最近一轮模型的原始流式输出，供输出格式/越权校验失败时落日志排查。
-    last_raw_output = ""
+    trace = AgentTrace(request, turn, "prepare_messages")
+    trace.fields["model"] = getattr(request.app.state.settings, "openai_model", None)
     try:
         # ---------------------------------------------------------------------
         # 步骤 2：每轮动态注入格式重申指令，并第一时间下发会话元信息
@@ -294,6 +320,7 @@ async def stream_agent_answer(
             # - FastAPI 异步生成器运行在单线程 AsyncIO 事件循环上；
             # - 直接调用同步 DB I/O 会卡死整个事件循环，导致高并发下其他用户的 SSE 推送全部停顿；
             # - 放到线程池执行是“保留同步 ORM 生态 + 兼顾异步流式并发”最务实的工程折中方案。
+            trace.stage = "append_message"
             await run_in_threadpool(append_message, session, turn, format_message)
         if turn is not None:
             # 开局立即把 conversation_id 和 title 推给前端：
@@ -317,54 +344,54 @@ async def stream_agent_answer(
                 message="已为你转接人工客服，请点击下方入口提交申请。",
             )
             if turn is not None:
+                trace.stage = "complete_turn"
                 result = await run_in_threadpool(complete_turn, session, turn, result)
-            yield sse("done", result.model_dump())
+            yield sse("done", result.model_dump(mode="json"))
             return
 
         delta_consumed = Event()
+        checkpointer = (
+            getattr(request.app.state, "checkpointer", None) if turn is not None else None
+        )
+        if checkpointer is not None and turn is not None:
+            # 新提问已通过 begin_turn 确认无未决草稿并持有排他锁，清理同线程历史终态快照避免旧状态串入
+            trace.stage = "checkpoint_reset"
+            await checkpointer.adelete_thread(turn.conversation_id)
 
         async def model_node(state: AgentGraphState, writer: StreamWriter) -> AgentGraphState:
             """LangGraph 模型推理节点：发起流式请求、增量推送 `delta` 并聚合工具调用或终态答案。"""
-            nonlocal partial_text, last_raw_output
+            nonlocal partial_text
             rounds = state.get("rounds", 0) + 1
             answering_tickets = state.get("answering_tickets", False)
+            cur_messages = list(state.get("messages") or messages)
+            cur_visible = set(state.get("visible_ids") or visible_ids)
+            trace.fields.update(round=rounds, finish_reason=None, raw_chars=0, text_chars=0)
             writer(sse("status", {"message": "正在处理你得问题"}))
+            trace.stage = "model_request"
             stream = await request.app.state.llm_client.chat.completions.create(
                 model=request.app.state.settings.openai_model,
-                messages=messages,
+                messages=cur_messages,
                 **(
-                    # 为什么 `response_format` 与 `tools` 互斥动态切换，而不同时传入：
-                    # - 许多 OpenAI 兼容模型（如通义千问等）在同时传 `tools` 与 `response_format={"type": "json_object"}`
-                    #   时会直接返回 400 错误，或静默导致 Function Calling 失效；
-                    # - 因此在需要查工具阶段开放 `tools` + `tool_choice="auto"` 由模型自主决策；
-                    # - 查完 `approve_tickets` 拿到工单结果后，切到 `json_object` 强制收敛为结构化回答并禁止继续调工具。
                     {"response_format": {"type": "json_object"}}
                     if answering_tickets
                     else {"tools": ORDER_TOOL, "tool_choice": "auto"}
                 ),
                 stream=True,
             )
-            # calls：按 tool_call 的 `index` 聚合流式分片（支持模型单轮并行调用多个工具 Parallel Tool Calls）。
-            # - 原理：流式响应中，OpenAI 协议会把一个工具调用拆成多个 chunk：
-            #   首个 chunk 通常带 `id` 和 `function.name`，后续多个 chunk 逐段吐出 `function.arguments` 的 JSON 碎片；
-            # - 必须按 index 完整拼接后才能反序列化执行，绝不能在收到半截分片时就尝试解析。
             calls: dict[int, dict] = {}
-            # 为本轮推理创建独立的增量 JSON 解析器，负责实时剥离 JSON 外壳、仅吐出 `message` 文本并做白名单校验。
-            answer = StreamAnswerParser(visible_ids, answering_tickets or ticket_query)
+            answer = StreamAnswerParser(cur_visible, answering_tickets or ticket_query)
             finish_reason = None
             try:
+                trace.stage = "model_stream"
                 async with stream:
                     async for chunk in stream:
-                        # 主动检测客户端是否已断开 HTTP 连接（例如用户点击“停止生成”、刷新或关闭标签页）：
-                        # 及时 return 退出 `async with stream` 关闭上游流，既停止浪费 Token，又触发 finally 释放会话锁。
                         if await request.is_disconnected():
                             return {"rounds": rounds, "disconnected": True}
-                        # 部分厂商在流末尾会发送只含 usage 统计、choices 为空的心跳/统计帧，需跳过。
                         if not chunk.choices:
                             continue
                         finish_reason = chunk.choices[0].finish_reason or finish_reason
+                        trace.fields["finish_reason"] = finish_reason
                         delta = chunk.choices[0].delta
-                        # 分支 A：收集并拼接本 chunk 中的工具调用分片。
                         for part in delta.tool_calls or []:
                             call = calls.setdefault(
                                 part.index,
@@ -379,17 +406,18 @@ async def stream_agent_answer(
                             if part.function:
                                 call["function"]["name"] += part.function.name or ""
                                 call["function"]["arguments"] += part.function.arguments or ""
-                        # 分支 B：仅在当前尚未出现工具调用时，把模型增量内容送入 JSON 状态机提取正文并推给前端。
-                        # 这样既防止工具调用参数泄露到聊天正文，也避免模型吐出的 `{"route":...}` 原始 JSON 暴露给用户。
                         if delta.content and not calls:
+                            trace.stage = "answer_feed"
                             fragment = answer.feed(delta.content)
                             partial_text = answer.text
                             if fragment:
+                                trace.stage = "delta_delivery"
                                 delta_consumed.clear()
                                 writer(sse("delta", {"content": fragment}))
-                                # 等 SSE 消费当前正文，再读取下一段模型输出。
                                 await delta_consumed.wait()
+                        trace.stage = "model_stream"
                 if calls:
+                    trace.stage = "tool_validation"
                     if finish_reason not in {"tool_calls", "stop"}:
                         raise ValueError("工具参数未完整返回")
                     if answer.has_answer:
@@ -398,25 +426,95 @@ async def stream_agent_answer(
                         "rounds": rounds,
                         "tool_calls": [calls[index] for index in sorted(calls)],
                     }
+                trace.stage = "answer_finish"
                 return {"rounds": rounds, "tool_calls": [], "result": answer.finish(finish_reason)}
             finally:
-                last_raw_output = answer.raw_output
+                trace.fields.update(raw_chars=len(answer.raw_output), text_chars=len(answer.text))
 
         async def tool_node(state: AgentGraphState, writer: StreamWriter) -> AgentGraphState:
-            """LangGraph 工具执行节点：落库工具调用消息、在线程池执行只读业务工具并回写观察结果。"""
+            """LangGraph 工具执行节点：执行只读工具，或在进入暂停节点前校验本人订单归属并固化售后草稿。"""
+            trace.stage = "tool_node"
             if await request.is_disconnected():
                 return {"disconnected": True}
             tool_calls = state.get("tool_calls", [])
             answering_tickets = state.get("answering_tickets", False)
-            messages.append({"role": "assistant", "tool_calls": tool_calls})
+            cur_messages = list(state.get("messages") or messages)
+            cur_visible = set(state.get("visible_ids") or visible_ids)
+            prepared_draft: dict | None = None
+
+            assistant_call_msg = {"role": "assistant", "tool_calls": tool_calls}
+            cur_messages.append(assistant_call_msg)
             if turn is not None:
-                await run_in_threadpool(append_message, session, turn, messages[-1])
-            # 依次执行每个工具，将业务查询结果作为 `role="tool"` 观察消息（Observation）写回对话历史。
+                trace.stage = "append_message"
+                await run_in_threadpool(append_message, session, turn, assistant_call_msg)
+
             for call in tool_calls:
                 if await request.is_disconnected():
                     return {"disconnected": True}
                 tool_name = call["function"]["name"]
-                # 在耗时工具执行前先通过 StreamWriter 推送细粒度状态提示，提升流式交互体验。
+                trace.stage = "tool_prepare"
+                trace.fields["last_tool"] = (
+                    tool_name if any(t["function"]["name"] == tool_name for t in ORDER_TOOL)
+                    else "unknown"
+                )
+
+                if tool_name == "prepare_after_sales_ticket":
+                    if prepared_draft is not None:
+                        obs = json.dumps(
+                            {"error": "单次仅支持确认一份售后申请草稿"}, ensure_ascii=False
+                        )
+                        cur_messages.append(
+                            {"role": "tool", "tool_call_id": call["id"], "content": obs}
+                        )
+                        if turn is not None:
+                            trace.stage = "append_message"
+                            await run_in_threadpool(append_message, session, turn, cur_messages[-1])
+                        continue
+                    try:
+                        args = PrepareAfterSalesArgs.model_validate_json(
+                            call["function"]["arguments"]
+                        )
+                    except ValueError:
+                        obs = json.dumps({"error": "售后申请草稿参数无效"}, ensure_ascii=False)
+                        cur_messages.append(
+                            {"role": "tool", "tool_call_id": call["id"], "content": obs}
+                        )
+                        if turn is not None:
+                            trace.stage = "append_message"
+                            await run_in_threadpool(append_message, session, turn, cur_messages[-1])
+                        continue
+
+                    writer(sse("status", {"message": "正在核实订单并生成售后草稿"}))
+                    trace.stage = "order_check"
+                    order_row = await run_in_threadpool(
+                        find_owned_order, session, current_user, args.order_ref
+                    )
+                    if order_row is None:
+                        obs = json.dumps(
+                            {"error": "订单不存在或无权访问，请先与用户核实正确的本人订单号"},
+                            ensure_ascii=False,
+                        )
+                        cur_messages.append(
+                            {"role": "tool", "tool_call_id": call["id"], "content": obs}
+                        )
+                        if turn is not None:
+                            trace.stage = "append_message"
+                            await run_in_threadpool(append_message, session, turn, cur_messages[-1])
+                        continue
+
+                    cur_visible.add(order_row.id)
+                    draft_id = uuid4().hex
+                    prepared_draft = {
+                        "draft_id": draft_id,
+                        "request_id": state.get("request_id") or (turn.request_id if turn else ""),
+                        "order_id": order_row.id,
+                        "order_no": order_row.order,
+                        "question": args.question,
+                        "tool_call_id": call["id"],
+                        "idempotency_key": f"hitl-{draft_id}",
+                    }
+                    continue
+
                 writer(
                     sse(
                         "status",
@@ -431,7 +529,7 @@ async def stream_agent_answer(
                         },
                     )
                 )
-                # 工具内部会执行同步 SQLAlchemy 查询/知识库检索，必须放进线程池防止阻塞事件循环。
+                trace.stage = "tool_execute"
                 observation, ids = await run_in_threadpool(
                     execute_order_tool,
                     tool_name,
@@ -440,15 +538,13 @@ async def stream_agent_answer(
                     current_user,
                     request.app.state.settings,
                 )
-                # 将工具返回的可信 ID 集合并入本会话白名单（知识库工具返回空集合，不会污染订单白名单）。
-                visible_ids.update(ids)
+                cur_visible.update(ids)
                 tool_result = json.loads(observation)
                 if tool_name == "approve_tickets" and "tickets" in tool_result:
                     answering_tickets = True
                 if tool_name == "search_ticket_summaryArgs" and "total_count" in tool_result:
                     answering_tickets = True
-                # 按 OpenAI Tool Calling 规范，每条 tool 消息必须携带对应的 `tool_call_id` 以便模型对齐结果。
-                messages.append(
+                cur_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call["id"],
@@ -456,23 +552,144 @@ async def stream_agent_answer(
                     }
                 )
                 if turn is not None:
-                    await run_in_threadpool(append_message, session, turn, messages[-1])
+                    trace.stage = "append_message"
+                    await run_in_threadpool(append_message, session, turn, cur_messages[-1])
+
             return {
+                "messages": cur_messages,
+                "visible_ids": sorted(cur_visible),
                 "tool_calls": [],
                 "answering_tickets": answering_tickets,
+                "pending_draft": prepared_draft,
             }
 
-        # ---------------------------------------------------------------------
-        # 步骤 4：通过编译后的 LangGraph 状态图驱动 `model ↔ tools` 多轮循环
-        # ---------------------------------------------------------------------
-        # 由条件边 `route_after_model` / `route_after_tools` 控制工具分支跳转、断线早退与最大轮数上限，
-        # 外层只需单次 `astream` 转发自定义 SSE 帧并收集最终状态。
-        agent_graph = build_agent_graph(model_node, tool_node)
+        async def confirm_ticket_node(
+            state: AgentGraphState, writer: StreamWriter
+        ) -> AgentGraphState:
+            """独立人工确认节点：调用 `interrupt()` 暂停；恢复后核验草稿与本人订单归属并执行建单或取消。"""
+            trace.stage = "confirm_ticket"
+            draft = state.get("pending_draft")
+            if not isinstance(draft, dict) or not draft.get("draft_id"):
+                raise ValueError("缺少有效的待确认售后草稿")
+
+            decision = interrupt(
+                {
+                    "draft_id": draft["draft_id"],
+                    "order_id": draft["order_id"],
+                    "order_no": draft["order_no"],
+                    "question": draft["question"],
+                }
+            )
+            if not isinstance(decision, dict):
+                raise ValueError("无效的断点恢复指令")
+            if (
+                decision.get("draft_id") != draft["draft_id"]
+                or decision.get("request_id") != draft.get("request_id")
+            ):
+                raise ValueError("恢复指令与当前挂起草稿不匹配")
+
+            cur_messages = list(state.get("messages") or [])
+            action = decision.get("action")
+            if action == "cancel":
+                writer(sse("status", {"message": "正在取消售后申请"}))
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": draft["tool_call_id"],
+                    "content": json.dumps(
+                        {"status": "cancelled", "message": "用户已取消售后申请"},
+                        ensure_ascii=False,
+                    ),
+                }
+                cur_messages.append(tool_msg)
+                return {
+                    "messages": cur_messages,
+                    "pending_draft": None,
+                    "result": AgentResult(
+                        route="answer",
+                        order_id=draft["order_id"],
+                        message="已取消，未提交售后申请",
+                    ),
+                }
+
+            if action == "confirm":
+                writer(sse("status", {"message": "正在提交售后工单"}))
+                trace.stage = "order_check"
+                owned = await run_in_threadpool(
+                    find_owned_order, session, current_user, draft["order_id"]
+                )
+                if owned is None:
+                    raise PermissionError("订单不存在或无权访问")
+                final_question = str(decision.get("question") or draft["question"]).strip()
+                trace.stage = "create_ticket"
+                ticket = await run_in_threadpool(
+                    create_ticket,
+                    session,
+                    current_user,
+                    agentticketsInput(order_id=draft["order_id"], question=final_question),
+                    draft["idempotency_key"],
+                )
+                ticket_view = agentticketsResult.model_validate(ticket)
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": draft["tool_call_id"],
+                    "content": json.dumps(
+                        {
+                            "status": "created",
+                            "ticket_code": ticket.code,
+                            "ticket_id": ticket.id,
+                            "order_no": draft["order_no"],
+                            "question": ticket.question,
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+                cur_messages.append(tool_msg)
+                return {
+                    "messages": cur_messages,
+                    "pending_draft": None,
+                    "result": AgentResult(
+                        route="answer",
+                        order_id=draft["order_id"],
+                        message=(
+                            f"已为你提交订单 {draft['order_no']} 的售后申请"
+                            f"（工单编号：{ticket.code}），可在下方查看处理进度。"
+                        ),
+                        ticket=ticket_view,
+                    ),
+                }
+
+            raise ValueError("不支持的确认动作")
+
+        trace.stage = "graph_build"
+        agent_graph = build_agent_graph(
+            model_node,
+            tool_node,
+            confirm_ticket_node=confirm_ticket_node,
+            checkpointer=checkpointer,
+        )
+        graph_config: dict = {"recursion_limit": MAX_AGENT_TURNS * 2 + 4}
+        if checkpointer is not None and turn is not None:
+            graph_config["configurable"] = {"thread_id": turn.conversation_id}
+
+        initial_state: AgentGraphState = {
+            "rounds": 0,
+            "request_id": turn.request_id if turn is not None else "",
+            "messages": list(messages),
+            "visible_ids": sorted(visible_ids),
+            "tool_calls": [],
+            "answering_tickets": False,
+            "pending_draft": None,
+            "result": None,
+            "disconnected": False,
+        }
+
         final_state: AgentGraphState = {}
+        saw_interrupt = False
+        trace.stage = "graph_run"
         async with aclosing(
             agent_graph.astream(
-                {"rounds": 0, "answering_tickets": False},
-                config={"recursion_limit": MAX_AGENT_TURNS * 2 + 2},
+                initial_state,
+                config=graph_config,
                 stream_mode=["custom", "values"],
             )
         ) as graph_stream:
@@ -482,19 +699,50 @@ async def stream_agent_answer(
                     if data.startswith("event: delta\n"):
                         delta_consumed.set()
                 else:
+                    if isinstance(data, dict) and "__interrupt__" in data:
+                        saw_interrupt = True
                     final_state = data
 
+        # 先识别并核对实际持久化中断，完成业务挂起落库并发送 approval_required 后立即释放本次 SSE
+        if saw_interrupt and turn is not None and checkpointer is not None:
+            trace.stage = "checkpoint_read"
+            snap = await agent_graph.aget_state(graph_config)
+            paused_draft = snap.values.get("pending_draft") if snap and snap.values else None
+            if (
+                snap
+                and "confirm_ticket" in (snap.next or ())
+                and isinstance(paused_draft, dict)
+                and paused_draft.get("request_id") == turn.request_id
+            ):
+                trace.stage = "pause_turn"
+                public_draft = await run_in_threadpool(
+                    pause_turn, session, current_user, turn, paused_draft
+                )
+                yield sse(
+                    "approval_required",
+                    {
+                        "conversation_id": turn.conversation_id,
+                        "title": turn.title,
+                        "draft": public_draft,
+                    },
+                )
+                return
+
         if final_state.get("disconnected"):
+            trace.report("client_disconnected")
             return
 
-        if "result" not in final_state:
-            # 兜底熔断：跑满 MAX_AGENT_TURNS 轮仍未收敛出最终回答（例如模型一直重复调工具），主动报错终止。
+        trace.stage = "graph_result"
+        result = final_state.get("result")
+        if result is None or (
+            turn is not None and final_state.get("request_id") != turn.request_id
+        ):
             raise ValueError("问答模型未在限定轮次内完成回答")
 
-        result = final_state["result"]
         if turn is not None:
+            trace.stage = "complete_turn"
             result = await run_in_threadpool(complete_turn, session, turn, result)
-        yield sse("done", result.model_dump())
+        yield sse("done", result.model_dump(mode="json"))
         return
 
     # -------------------------------------------------------------------------
@@ -503,37 +751,42 @@ async def stream_agent_answer(
     # 为什么在生成器内部捕获异常并 `yield sse("error", ...)`，而不是直接把异常抛给 FastAPI：
     # - 一旦 HTTP 200 的 SSE 流已经开始下发（例如已经发过 `conversation` / `status`），HTTP 状态码无法再改成 500/502；
     # - 直接抛异常只会让底层 TCP 连接突然断开，前端看不到明确原因；
-    # - 转为结构化 `error` 事件可让前端精准弹窗提示用户重试，同时后端用 logger.exception 保留完整堆栈便于排障。
-    except OpenAIError:
-        logger.exception("流式问答模型请求失败")
+    # SSE 协议保持不变，后端按请求记录脱敏诊断。
+    except OpenAIError as exc:
+        trace.report("model_request_failed", exc)
         vaildateanswer = is_order_ticket(payload.message, messages)
         if not partial_text and vaildateanswer is not None:
             try:
                 # 同步查库放进线程池，避免阻塞 FastAPI 异步事件循环
+                trace.stage = "fallback_query"
                 fallback_text = await run_in_threadpool(
                     fallback_message, vaildateanswer, session, current_user
                 )
                 result = AgentResult(route="answer", order_id=None, message=fallback_text)
                 if turn is not None:
                     # 必须落库并把 turn.finished 置为 True，否则 finally 会误标成 interrupted
+                    trace.stage = "complete_turn"
                     result = await run_in_threadpool(complete_turn, session, turn, result)
                 yield sse("delta", {"content": result.message})
-                yield sse("done", result.model_dump())
+                yield sse("done", result.model_dump(mode="json"))
                 return
-            except Exception:
-                logger.exception("模型不可用时的本地降级查询失败")
+            except Exception as exc:
+                trace.report("fallback_failed", exc)
         yield sse("error", {"code": 502, "message": "问答模型暂时不可用，请重试"})
-    except ValueError:
-        # 记录最近一轮模型原始输出，这是排查提示词跑偏、JSON 格式损坏或订单越权拦截的关键现场证据。
-        logger.exception("流式问答输出校验失败，模型原始输出=%r", last_raw_output or None)
+    except ValueError as exc:
+        trace.report("validation_failed", exc)
         yield sse("error", {"code": 502, "message": "未能获得完整有效的回答，请重试"})
-    except Exception:
-        logger.exception("流式问答处理失败")
+    except Exception as exc:
+        trace.report("answer_failed", exc)
         yield sse("error", {"code": 500, "message": "问答服务发生错误，请重试"})
 
     # -------------------------------------------------------------------------
     # 步骤 6：不可打断的终态清理与防锁泄漏兜底（finally + CancelScope Shield）
     # -------------------------------------------------------------------------
+    except (CancelledError, GeneratorExit):
+        if not trace.reported and not (turn and turn.finished):
+            trace.report("stream_cancelled")
+        raise
     finally:
         if turn is not None and not turn.finished:
             # 为什么必须用 `CancelScope(shield=True)` 包裹 `fail_turn`：
@@ -543,14 +796,18 @@ async def stream_agent_answer(
             #   导致数据库里会话表的并发锁 `active_request_id` 永远无法释放，用户后续发起提问会持续报 409 冲突！
             # - 同时把 `partial_text` 一并传给 `fail_turn` 落库，保留中断前已经展示给用户的半段正文。
             with CancelScope(shield=True):
-                await run_in_threadpool(
-                    fail_turn,
-                    session,
-                    turn,
-                    partial_text,
-                    "回答中断或生成失败",
-                    "interrupted",
-                )
+                try:
+                    await run_in_threadpool(
+                        fail_turn,
+                        session,
+                        turn,
+                        partial_text,
+                        "回答中断或生成失败",
+                        "interrupted",
+                    )
+                except Exception as exc:
+                    trace.report("cleanup_failed", exc)
+                    raise
 
 
 def fallback_message(kind: str, session: Session, current_user: User) -> str:
@@ -587,3 +844,220 @@ def fallback_message(kind: str, session: Session, current_user: User) -> str:
             lines.append("仅展示前10条工单")
         return "问答模型暂时不可用，已为你直接查询到以下工单：\n" + "\n".join(lines)
     raise ValueError(f"不支持的降级查询类型:{kind}")
+
+
+async def stream_agent_resume(
+    payload: AgentResumeInput,
+    request: Request,
+    session: Session,
+    current_user: User,
+    turn: ChatTurn,
+) -> AsyncIterator[str]:
+    """从同一 `thread_id` 的 LangGraph 检查点恢复执行人工确认或取消决策，并流式推送终态结果。"""
+    trace = AgentTrace(request, turn, "resume_load")
+    try:
+        yield sse("conversation", {"id": turn.conversation_id, "title": turn.title})
+        checkpointer = getattr(request.app.state, "checkpointer", None)
+        draft_row = await run_in_threadpool(
+            session.get, ConversationTicketDraft, turn.draft_id
+        )
+        if draft_row is None:
+            raise ValueError("找不到待恢复的售后决策记录")
+
+        # 特殊安全补偿分支：检查点已核实丢失、尚未建单且用户明确请求取消 -> 不调用 Command，直接安全完成取消收尾
+        if turn.missing_checkpoint_cancel:
+            yield sse("status", {"message": "正在安全取消售后申请"})
+            tool_msg = {
+                "role": "tool",
+                "tool_call_id": draft_row.tool_call_id,
+                "content": json.dumps(
+                    {"status": "cancelled", "message": "用户已取消售后申请"},
+                    ensure_ascii=False,
+                ),
+            }
+            result = AgentResult(
+                route="answer",
+                order_id=draft_row.order_id,
+                message="已取消，未提交售后申请",
+            )
+            trace.stage = "complete_turn"
+            result = await run_in_threadpool(
+                complete_turn, session, turn, result, [tool_msg]
+            )
+            yield sse("delta", {"content": result.message})
+            yield sse("done", result.model_dump(mode="json"))
+            return
+
+        async def _unused_node(state: AgentGraphState) -> AgentGraphState:
+            return state
+
+        async def confirm_ticket_node(
+            state: AgentGraphState, writer: StreamWriter
+        ) -> AgentGraphState:
+            draft = state.get("pending_draft")
+            trace.stage = "confirm_ticket"
+            if not isinstance(draft, dict) or not draft.get("draft_id"):
+                raise ValueError("缺少有效的待确认售后草稿")
+
+            decision = interrupt(
+                {
+                    "draft_id": draft["draft_id"],
+                    "order_id": draft["order_id"],
+                    "order_no": draft["order_no"],
+                    "question": draft["question"],
+                }
+            )
+            if not isinstance(decision, dict):
+                raise ValueError("无效的断点恢复指令")
+            if (
+                decision.get("draft_id") != draft["draft_id"]
+                or decision.get("request_id") != draft.get("request_id")
+                or draft["order_id"] != draft_row.order_id
+            ):
+                raise ValueError("恢复指令与已持久化的业务决策记录不一致")
+
+            cur_messages = list(state.get("messages") or [])
+            if decision.get("action") == "cancel":
+                writer(sse("status", {"message": "正在取消售后申请"}))
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": draft["tool_call_id"],
+                    "content": json.dumps(
+                        {"status": "cancelled", "message": "用户已取消售后申请"},
+                        ensure_ascii=False,
+                    ),
+                }
+                cur_messages.append(tool_msg)
+                return {
+                    "messages": cur_messages,
+                    "pending_draft": None,
+                    "result": AgentResult(
+                        route="answer",
+                        order_id=draft["order_id"],
+                        message="已取消，未提交售后申请",
+                    ),
+                }
+
+            if decision.get("action") == "confirm":
+                writer(sse("status", {"message": "正在提交售后工单"}))
+                trace.stage = "order_check"
+                owned = await run_in_threadpool(
+                    find_owned_order, session, current_user, draft_row.order_id
+                )
+                if owned is None:
+                    raise PermissionError("订单不存在或无权访问")
+                trace.stage = "create_ticket"
+                ticket = await run_in_threadpool(
+                    create_ticket,
+                    session,
+                    current_user,
+                    agentticketsInput(
+                        order_id=draft_row.order_id,
+                        question=draft_row.question,
+                    ),
+                    draft_row.idempotency_key,
+                )
+                ticket_view = agentticketsResult.model_validate(ticket)
+                tool_msg = {
+                    "role": "tool",
+                    "tool_call_id": draft["tool_call_id"],
+                    "content": json.dumps(
+                        {
+                            "status": "created",
+                            "ticket_code": ticket.code,
+                            "ticket_id": ticket.id,
+                            "order_no": draft["order_no"],
+                            "question": ticket.question,
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+                cur_messages.append(tool_msg)
+                return {
+                    "messages": cur_messages,
+                    "pending_draft": None,
+                    "result": AgentResult(
+                        route="answer",
+                        order_id=draft_row.order_id,
+                        message=(
+                            f"已为你提交订单 {draft['order_no']} 的售后申请"
+                            f"（工单编号：{ticket.code}），可在下方查看处理进度。"
+                        ),
+                        ticket=ticket_view,
+                    ),
+                }
+            raise ValueError("不支持的确认动作")
+
+        trace.stage = "graph_build"
+        agent_graph = build_agent_graph(
+            _unused_node,
+            _unused_node,
+            confirm_ticket_node=confirm_ticket_node,
+            checkpointer=checkpointer,
+        )
+        resume_cmd = Command(
+            resume={
+                "draft_id": turn.draft_id,
+                "request_id": turn.request_id,
+                "action": turn.action,
+                "question": turn.question,
+            }
+        )
+        graph_config = {
+            "configurable": {"thread_id": turn.conversation_id},
+            "recursion_limit": MAX_AGENT_TURNS * 2 + 4,
+        }
+        final_state: AgentGraphState = {}
+        trace.stage = "graph_run"
+        async with aclosing(
+            agent_graph.astream(
+                resume_cmd,
+                config=graph_config,
+                stream_mode=["custom", "values"],
+            )
+        ) as graph_stream:
+            async for mode, data in graph_stream:
+                if mode == "custom":
+                    yield data
+                else:
+                    final_state = data
+
+        trace.stage = "graph_result"
+        result = final_state.get("result")
+        if result is None or final_state.get("request_id") != turn.request_id:
+            raise ValueError("断点恢复未生成有效的最终结果")
+
+        resume_tool_msgs = [
+            msg
+            for msg in (final_state.get("messages") or [])
+            if isinstance(msg, dict)
+            and msg.get("role") == "tool"
+            and msg.get("tool_call_id") == draft_row.tool_call_id
+        ]
+        trace.stage = "complete_turn"
+        result = await run_in_threadpool(
+            complete_turn, session, turn, result, resume_tool_msgs
+        )
+        if checkpointer is not None:
+            trace.stage = "checkpoint_reset"
+            await checkpointer.adelete_thread(turn.conversation_id)
+        yield sse("delta", {"content": result.message})
+        yield sse("done", result.model_dump(mode="json"))
+    except PermissionError as exc:
+        trace.report("resume_permission_denied", exc)
+        yield sse("error", {"code": 404, "message": "订单不存在或无权访问"})
+    except Exception as exc:
+        trace.report("resume_failed", exc)
+        yield sse("error", {"code": 500, "message": "售后申请处理异常，请刷新对话查看最新状态"})
+    except (CancelledError, GeneratorExit):
+        if not trace.reported and not (turn and turn.finished):
+            trace.report("stream_cancelled")
+        raise
+    finally:
+        if not turn.finished:
+            with CancelScope(shield=True):
+                try:
+                    await run_in_threadpool(release_resume_lock, session, turn)
+                except Exception as exc:
+                    trace.report("cleanup_failed", exc)
+                    raise

@@ -115,7 +115,7 @@ def partial_message(raw: str) -> str | None:
             char = raw[position]
             if char == '"':
                 # 遇到未转义的闭合双引号：整个 message 字符串已完整收齐，直接用 json.loads 解码并返回。
-                return json.loads(raw[start:position + 1])
+                return json.loads(raw[start : position + 1])
             if char == "\\":
                 # 遇到转义起始反斜杠：必须确保整个转义序列已完整到达，否则停在 safe_end 等待下一片 chunk。
                 if position + 1 >= len(raw):
@@ -124,7 +124,7 @@ def partial_message(raw: str) -> str | None:
                     # Unicode 转义 `\uXXXX` 固定占 6 字符，未收齐先暂缓推送。
                     if position + 6 > len(raw):
                         break
-                    code = int(raw[position + 2:position + 6], 16)
+                    code = int(raw[position + 2 : position + 6], 16)
                     length = 6
                     # 判断是否为 UTF-16 高代理项（High Surrogate，范围 0xD800~0xDBFF）：
                     # JSON 对补充平面字符（如大部分 Emoji）采用 12 字符的高低代理对 `\uD83D\uDE00` 表示；
@@ -145,7 +145,6 @@ def partial_message(raw: str) -> str | None:
         # 尚未遇到结束双引号：截取截至 safe_end 的安全前缀，手工补齐闭合 `"`，交由 json.loads 完成全部转义还原。
         return json.loads(raw[start:safe_end] + '"')
     return None
-
 
 
 class StreamAnswerParser:
@@ -230,7 +229,11 @@ class StreamAnswerParser:
             return ""
         # 路径 2（工单查询纯文本兜底）：工单查询的响应元数据业务上已确定，若模型未包裹 `{...}` 直接输出自然语言，
         # 自动补全 metadata 避免解析报错。
-        if self.answering_tickets and self.raw_output.strip() and not self.raw_output.lstrip().startswith("{"):
+        if (
+            self.answering_tickets
+            and self.raw_output.strip()
+            and not self.raw_output.lstrip().startswith("{")
+        ):
             self.metadata = StreamAnswerMetadata(route="answer", order_id=None)
             fragment = self.raw_output[len(self.text) :]
         # 路径 3（两段式协议兼容）：缓冲首行元信息 JSON，直到遇到第一个换行符 `\n`。
@@ -284,6 +287,8 @@ class StreamAnswerParser:
             # 注意第二个条件：即便 `message` 为空字符串或极短 JSON 未在流式阶段触发 `json_mode`，
             # 只要整体以 `{` 开头，这里仍会进行完整 JSON 校验。
             result = AgentResult.model_validate_json(self.raw_output)
+            if result.ticket is not None:
+                raise ValueError("模型输出不允许包含工单数据")
             if result.order_id is not None and result.order_id not in self.visible_ids:
                 raise ValueError("未经核实的订单")
         elif self.metadata is not None:

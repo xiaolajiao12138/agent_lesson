@@ -17,7 +17,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..db import Base
@@ -50,6 +50,7 @@ class Conversation(Base):
     # 建索引以加速侧边栏按“最近活跃时间倒序”展示会话列表
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     active_request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pending_draft: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
 
 class ConversationMessage(Base):
@@ -83,3 +84,29 @@ class ConversationMessage(Base):
     # 消息生命周期状态（pending / complete / failed / interrupted），用于过滤脏轮次不污染后续上下文
     status: Mapped[str] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ConversationTicketDraft(Base):
+    """售后工单人工确认（HITL）业务决策表（映射表 “agent_ticket_draft”）。
+    状态流转：PENDING -> CONFIRMING -> CONFIRMED -> CANCELLING -> CANCELLED"""
+
+    __tablename__ = "agent_ticket_drafts"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "request_id", name="uq_ticket_draft_conv_req"),
+    )
+    draft_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("agent_conversations.id"), index=True)
+    request_id: Mapped[str] = mapped_column(String(64), index=True)
+    order_id: Mapped[str] = mapped_column(String(64))
+    order_no: Mapped[str] = mapped_column(String(64))
+    tool_call_id: Mapped[str] = mapped_column(String(128))
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True)
+    # 决策状态 PENDING / CONFIRMING / CANCELLING / CONFIRMED /CANCELLED
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    # 初始为Agent生成的草稿描述，用户点击确认时冻结为用户最终确认的描述
+    question: Mapped[str] = mapped_column(Text)
+    ticket_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
