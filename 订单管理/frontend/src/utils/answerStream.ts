@@ -1,4 +1,4 @@
-import type { ChatAnswer } from '../types';
+import type { ChatAnswer, ChatStreamOutcome } from '../types';
 import { ApiError } from './http/axios/axiosTransform';
 
 export type AnswerStreamEvent =
@@ -11,7 +11,7 @@ export async function consumeAnswerStream(
   stream: ReadableStream<Uint8Array>,
   onEvent: (event: AnswerStreamEvent) => void,
   signal?: AbortSignal,
-): Promise<ChatAnswer> {
+): Promise<ChatStreamOutcome> {
   const reader = stream.getReader(), decoder = new TextDecoder();
   let buffer = '';
   try {
@@ -38,6 +38,29 @@ export async function consumeAnswerStream(
           onEvent({ type, id: data.id, title: data.title });
         }
         if (type === 'delta' && typeof data.content === 'string') onEvent({ type, content: data.content });
+        if (type === 'approval_required') {
+          const draft = data.draft;
+          if (
+            !draft || typeof draft !== 'object' ||
+            typeof draft.draft_id !== 'string' ||
+            typeof draft.order_id !== 'string' ||
+            typeof draft.order_no !== 'string' ||
+            typeof draft.question !== 'string'
+          ) {
+            throw new Error('售后确认草稿格式错误');
+          }
+          return {
+            approval_required: true,
+            conversation_id: typeof data.conversation_id === 'string' ? data.conversation_id : null,
+            title: typeof data.title === 'string' ? data.title : null,
+            draft: {
+              draft_id: draft.draft_id,
+              order_id: draft.order_id,
+              order_no: draft.order_no,
+              question: draft.question,
+            },
+          };
+        }
         if (type === 'done') {
           if (!['answer', 'transfer'].includes(data.route) || typeof data.message !== 'string' ||
               !data.message.trim() || (data.order_id !== null && data.order_id !== undefined && typeof data.order_id !== 'string')) {

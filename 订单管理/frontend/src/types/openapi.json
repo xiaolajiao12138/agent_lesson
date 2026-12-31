@@ -39,6 +39,52 @@
         "title": "AgentInput",
         "type": "object"
       },
+      "AgentResumeInput": {
+        "additionalProperties": false,
+        "description": "人工确认或取消售后工单草稿的回复请求入参（不接受前端传order_id）",
+        "properties": {
+          "action": {
+            "enum": [
+              "confirm",
+              "cancel"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "conversation_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "draft_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "question": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "draft_id",
+          "action"
+        ],
+        "title": "AgentResumeInput",
+        "type": "object"
+      },
       "ApiResponse_ConversationDetail_": {
         "properties": {
           "code": {
@@ -570,10 +616,32 @@
       "ConversationDetail": {
         "description": "单个会话详情响应模型：继承 `ConversationSummary` 并附带按序排列的消息明细列表。\n\n【为什么用类继承而非复制粘贴字段】\n复用父类的 `from_attributes=True`、基础元数据字段以及 `restore_utc` 校验器，遵循 DRY 原则，\n确保列表视图与详情视图的公共字段定义永远保持一致。",
         "properties": {
+          "can_cancel": {
+            "default": false,
+            "title": "Can Cancel",
+            "type": "boolean"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "draft_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "PENDING",
+                  "CONFIRMING",
+                  "CANCELLING",
+                  "RECOVERY_REQUIRED"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Draft Status"
           },
           "id": {
             "title": "Id",
@@ -585,6 +653,16 @@
             },
             "title": "Messages",
             "type": "array"
+          },
+          "pending_draft": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingTicketDraft"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "title": {
             "title": "Title",
@@ -983,6 +1061,36 @@
         "title": "OrderUpdateInput",
         "type": "object"
       },
+      "PendingTicketDraft": {
+        "additionalProperties": false,
+        "description": "返回给前端与回复确认卡片的售后工单草稿（不暴漏内部锁与幂等键）",
+        "properties": {
+          "draft_id": {
+            "title": "Draft Id",
+            "type": "string"
+          },
+          "order_id": {
+            "title": "Order Id",
+            "type": "string"
+          },
+          "order_no": {
+            "title": "Order No",
+            "type": "string"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_id",
+          "order_id",
+          "order_no",
+          "question"
+        ],
+        "title": "PendingTicketDraft",
+        "type": "object"
+      },
       "RefreshInput": {
         "additionalProperties": false,
         "description": "使用刷新令牌换取新双令牌的请求入参模型。\n\n【作用是什么】\n仅接收 `refresh_token` 并做非空与最大长度校验，通过 `extra=\"forbid\"` 拒绝多余字段，\n避免客户端误传未知参数或把过长垃圾数据送入验签与哈希流程。",
@@ -1310,6 +1418,64 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/agent/answer/resume": {
+      "post": {
+        "description": "人工确认或取消售后工单草稿的断点恢复流式接口（SSE）。",
+        "operationId": "agentanswer_resume_api_agent_answer_resume_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentResumeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agentanswer Resume",
+        "tags": [
+          "智能客服"
+        ]
+      }
+    },
     "/api/agent/answer/stream": {
       "post": {
         "description": "流式大模型问答接口（SSE）。\n\n【作用是什么】\n- 接收用户提问与可选的历史会话 ID，开启一轮受并发锁保护的会话上下文，\n  并通过 Server-Sent Events（SSE）持续向前端推送工具调用状态与增量生成的回答文本。\n\n【类似的方法 / 替代方案】\n1. 普通一次性 JSON 接口：等模型与工具全部跑完再返回，实现最简单，但首字延迟高（TTFT 差），容易触发网关超时。\n2. WebSocket 全双工长连接：支持双向实时通信（如语音对话、随时打断插话），但需要维护连接状态、心跳重连与代理升级，架构更重。\n3. HTTP 短轮询（提交任务拿 task_id -> 前端定时轮询结果）：兼容性最好，但请求冗余、实时打字机体验差。\n\n【为什么用流式（StreamingResponse + text/event-stream）而不是其他方案】\n- 大模型生成 + 工具调用耗时较长，普通接口会让前端长时间白屏等待，也容易触发网关超时。\n- 客服问答本质是“客户端发一次请求 -> 服务端单向流式推回”，SSE 基于纯 HTTP，无需额外协议握手、天然适配浏览器 `fetch` 流式读取，\n  可以边查工具边推送状态提示（status）、边生成边推送增量正文（delta），并支持前端通过 `AbortController` 随时中断。",
@@ -1420,7 +1586,7 @@
     },
     "/api/agent/conversations/{conversation_id}": {
       "get": {
-        "description": "查询单个会话的完整消息记录（含系统消息、工具调用与最终回答，便于前端恢复和问题排查）。\n\n【作用是什么】\n- 用户点击历史会话或刷新页面时，按 `conversation_id` 拉取会话元信息与按时间顺序排列的全部消息。\n\n【类似的方法 / 替代方案】\n- 可用 SQLAlchemy ORM 关系属性（`relationship` + `selectinload`）一次预加载会话与消息；\n  这里显式分成 `owned_conversation`（校验归属）+ `saved_messages`（按序查消息）两步，\n  数据流向透明，新手更容易看懂权限校验和 SQL 查询各自发生在哪一行。",
+        "description": "查询单个会话的完整消息记录与待确认售后草稿状态（支持跨刷新恢复确认卡片）。",
         "operationId": "conversation_detail_api_agent_conversations__conversation_id__get",
         "parameters": [
           {

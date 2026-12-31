@@ -5,8 +5,9 @@ import { http } from "../utils/http/axios";
 import type { Result } from "../utils/http/axios/types";
 import { consumeAnswerStream, type AnswerStreamEvent } from "../utils/answerStream";
 import type {
-  ChatAnswer,
+  AgentResumeInput,
   ChatInput,
+  ChatStreamOutcome,
   ConversationDetail,
   ConversationSummary,
   KnowledgeDoc,
@@ -43,9 +44,16 @@ export const api = {
       url: "/order/list",
       data: params,
     }),
-  answerStream: async (data: ChatInput, onEvent: (event: AnswerStreamEvent) => void, signal?: AbortSignal): Promise<ChatAnswer> => {
+  answerStream: async (data: ChatInput, onEvent: (event: AnswerStreamEvent) => void, signal?: AbortSignal): Promise<ChatStreamOutcome> => {
     const stream = await http.post<ReadableStream<Uint8Array>>(
       { url: '/agent/answer/stream', data, adapter: 'fetch', responseType: 'stream', timeout: 90000, signal },
+      { isTransformResponse: false },
+    );
+    return consumeAnswerStream(stream, onEvent, signal);
+  },
+  resumeStream: async (data: AgentResumeInput, onEvent: (event: AnswerStreamEvent) => void, signal?: AbortSignal): Promise<ChatStreamOutcome> => {
+    const stream = await http.post<ReadableStream<Uint8Array>>(
+      { url: '/agent/answer/resume', data, adapter: 'fetch', responseType: 'stream', timeout: 90000, signal },
       { isTransformResponse: false },
     );
     return consumeAnswerStream(stream, onEvent, signal);

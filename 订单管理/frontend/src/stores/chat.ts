@@ -1,6 +1,13 @@
 import { defineStore } from 'pinia';
 import { api } from '../api';
-import type { ChatViewMessage, ConversationDetail, ConversationSummary, User } from '../types';
+import type {
+  ChatViewMessage,
+  ConversationDetail,
+  ConversationSummary,
+  DraftStatus,
+  PendingTicketDraft,
+  User,
+} from '../types';
 
 const pointerKey = (owner: string) => `order-management:current-conversation:${owner}`;
 function savePointer(owner: string, id: string | null) {
@@ -24,6 +31,7 @@ function visibleMessages(detail: ConversationDetail): ChatViewMessage[] {
       id: String(row.id), role: row.role, content: row.message,
       question: row.role === 'assistant' ? question : undefined,
       route: row.content.answer?.route, order_id: row.content.answer?.order_id,
+      ticket: row.role === 'assistant' && row.content.ticket ? row.content.ticket : undefined,
       error: row.role === 'assistant' && row.status !== 'complete',
       errorText: row.status !== 'complete' ? (row.content.error || '上次回答未完成，请重新发送') : undefined,
     }];
@@ -36,6 +44,10 @@ export const useChatStore = defineStore('chat', {
     conversationId: null as string | null,
     title: '新对话', messages: [] as ChatViewMessage[], input: '', busy: false, restoring: false,
     conversations: [] as ConversationSummary[],
+    pendingDraft: null as PendingTicketDraft | null,
+    draftStatus: null as DraftStatus | null,
+    canCancel: false,
+    draftQuestion: '',
   }),
   actions: {
     clear() {
@@ -43,6 +55,16 @@ export const useChatStore = defineStore('chat', {
       const generation = this.generation + 1;
       this.$reset();
       this.generation = generation;
+    },
+    setPendingDraft(
+      draft: PendingTicketDraft | null,
+      status: DraftStatus | null = draft ? 'PENDING' : null,
+      canCancel = false,
+    ) {
+      this.pendingDraft = draft;
+      this.draftStatus = status;
+      this.canCancel = canCancel;
+      this.draftQuestion = draft?.question ?? '';
     },
     async initialize(user: User | null) {
       const owner = user ? JSON.stringify([user.tenant_id, user.id]) : '';
@@ -73,7 +95,23 @@ export const useChatStore = defineStore('chat', {
       this.messages = visibleMessages(detail);
       this.input = '';
       this.busy = false;
+      const draft = detail.pending_draft ?? null;
+      this.pendingDraft = draft;
+      this.draftStatus = detail.draft_status ?? (draft ? 'PENDING' : null);
+      this.canCancel = Boolean(detail.can_cancel);
+      this.draftQuestion = draft?.question ?? '';
       savePointer(this.owner, detail.id);
+    },
+    async reloadCurrentConversation() {
+      const id = this.conversationId;
+      if (!id) return;
+      const generation = this.generation;
+      try {
+        const detail = await api.conversation(id);
+        if (generation === this.generation && this.conversationId === id) {
+          this.restore(detail);
+        }
+      } catch { /* 刷新详情失败时保留当前提示 */ }
     },
     rememberConversation(id: string, title: string) {
       this.conversationId = id;
@@ -105,6 +143,10 @@ export const useChatStore = defineStore('chat', {
       this.input = '';
       this.busy = false;
       this.restoring = false;
+      this.pendingDraft = null;
+      this.draftStatus = null;
+      this.canCancel = false;
+      this.draftQuestion = '';
       savePointer(this.owner, null);
     },
   },

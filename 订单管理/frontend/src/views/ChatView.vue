@@ -15,6 +15,7 @@ import { renderMarkdown } from "../utils/markdown";
 const chat = useChatStore();
 const { messages, input, busy, restoring, conversationId, title, conversations } = storeToRefs(chat);
 const scroller = ref<HTMLElement | null>(null);
+const composerInput = ref<{ focus?: () => void } | null>(null);
 const orders = ref<OrderListRow[]>([]),
   showTransfer = ref(false),
   transferring = ref(false),
@@ -31,6 +32,57 @@ let pageVisible = true,
   cachedScrollTop = 0,
   cachedScrollHeight = 0;
 let answerController: AbortController | null = null;
+let draftPollTimer: ReturnType<typeof setTimeout> | null = null;
+const pendingDraft = computed(() => chat.pendingDraft ?? null);
+const draftStatus = computed(() => chat.draftStatus ?? null);
+const canCancelDraft = computed(() => Boolean(chat.canCancel));
+const draftQuestion = computed({
+  get: () => chat.draftQuestion ?? "",
+  set: (val: string) => { chat.draftQuestion = val; },
+});
+function stopDraftPolling() {
+  if (draftPollTimer !== null) {
+    clearTimeout(draftPollTimer);
+    draftPollTimer = null;
+  }
+}
+async function focusComposer() {
+  await nextTick();
+  setTimeout(() => {
+    if (
+      !mounted ||
+      !pageVisible ||
+      busy.value ||
+      restoring.value ||
+      draftStatus.value !== null ||
+      showTransfer.value
+    ) {
+      return;
+    }
+    composerInput.value?.focus?.();
+    const raw = scroller.value?.parentElement?.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="输入你的问题"]',
+    );
+    if (raw && !raw.disabled) raw.focus();
+  }, 0);
+}
+function scheduleDraftPolling() {
+  stopDraftPolling();
+  if (
+    !mounted ||
+    !pageVisible ||
+    (draftStatus.value !== "CONFIRMING" && draftStatus.value !== "CANCELLING")
+  ) {
+    return;
+  }
+  const expectedId = conversationId.value;
+  const generation = conversationGeneration;
+  draftPollTimer = setTimeout(async () => {
+    if (!isActive(generation) || !pageVisible || conversationId.value !== expectedId) return;
+    await chat.reloadCurrentConversation?.();
+    scheduleDraftPolling();
+  }, 2500);
+}
 const isActive = (generation: number) =>
   mounted &&
   generation === conversationGeneration &&
@@ -39,6 +91,7 @@ const isActive = (generation: number) =>
 // KeepAlive 切页只停用组件，保留消息并继续接收流；真正卸载时才取消请求。
 onDeactivated(() => {
   pageVisible = false;
+  stopDraftPolling();
   if (scroller.value) {
     cachedScrollTop = scroller.value.scrollTop;
     cachedScrollHeight = scroller.value.scrollHeight;
@@ -47,6 +100,7 @@ onDeactivated(() => {
 });
 onActivated(async () => {
   pageVisible = true;
+  scheduleDraftPolling();
   await nextTick();
   // 等待 NCard 等子组件完成过渡/布局后再滚动，避免位置不准
   setTimeout(() => {
@@ -70,6 +124,7 @@ onActivated(async () => {
 });
 onBeforeUnmount(() => {
   mounted = false;
+  stopDraftPolling();
   ++conversationGeneration;
   answerController?.abort();
 });
@@ -100,6 +155,7 @@ onMounted(async () => {
     showError(error);
   }
   if (!isActive(generation)) return;
+  scheduleDraftPolling();
   try {
     orders.value = (await api.orders({ page_size: 100 })).item;
   } catch (error) {
@@ -110,7 +166,7 @@ onMounted(async () => {
 });
 async function send(value?: string) {
   const question = (value || input.value).trim();
-  if (!question || busy.value || restoring.value) return;
+  if (!question || busy.value || restoring.value || draftStatus.value !== null) return;
   const generation = conversationGeneration;
   const history = messages.value
     .filter((item) => !item.error && !item.streaming)
@@ -152,10 +208,17 @@ async function send(value?: string) {
     if (answer.conversation_id && answer.title) {
       chat.rememberConversation(answer.conversation_id, answer.title);
     }
+    if (answer.approval_required) {
+      messages.value = messages.value.filter((item) => item.id !== answerId);
+      chat.setPendingDraft?.(answer.draft, "PENDING", false);
+      scrollBottom();
+      return;
+    }
     Object.assign(answerCard, {
       content: answer.message,
       route: answer.route,
       order_id: answer.order_id,
+      ticket: answer.ticket || undefined,
       streaming: false,
     });
   } catch (error) {
@@ -165,13 +228,86 @@ async function send(value?: string) {
       error: true,
       errorText: error instanceof Error ? error.message : "请求失败，请重试",
     });
+    if (conversationId.value) void chat.reloadCurrentConversation?.();
   } finally {
     if (answerController === controller) answerController = null;
     if (isActive(generation)) {
       busy.value = false;
       scrollBottom();
+      void focusComposer();
     } else if (mounted && generation === conversationGeneration) {
       messages.value = messages.value.filter((item) => item.id !== answerId);
+    }
+  }
+}
+async function refreshDraftStatus() {
+  if (!conversationId.value || busy.value || restoring.value) return;
+  await chat.reloadCurrentConversation?.();
+  scheduleDraftPolling();
+  scrollBottom();
+}
+async function submitDraftDecision(action: "confirm" | "cancel") {
+  const draft = pendingDraft.value;
+  const cid = conversationId.value;
+  if (!draft || !cid || busy.value || restoring.value) return;
+  const trimmedQuestion = draftQuestion.value.trim();
+  if (action === "confirm" && !trimmedQuestion) return;
+
+  const generation = conversationGeneration;
+  busy.value = true;
+  stopDraftPolling();
+  const controller = new AbortController();
+  answerController = controller;
+  const answerId = crypto.randomUUID();
+  messages.value.push({
+    id: answerId,
+    role: "assistant",
+    content: "",
+    streaming: true,
+    progress: action === "confirm" ? "正在提交售后工单" : "正在取消售后申请",
+  });
+  const answerCard = messages.value[messages.value.length - 1]!;
+  try {
+    const outcome = await api.resumeStream(
+      {
+        conversation_id: cid,
+        draft_id: draft.draft_id,
+        action,
+        question: action === "confirm" ? trimmedQuestion : null,
+      },
+      (event) => {
+        if (!isActive(generation) || conversationId.value !== cid) return;
+        if (event.type === "conversation") chat.rememberConversation(event.id, event.title);
+        else if (event.type === "delta") answerCard.content += event.content;
+        else answerCard.progress = event.message;
+        scrollBottom();
+      },
+      controller.signal,
+    );
+    if (!isActive(generation) || conversationId.value !== cid) return;
+    if (!outcome.approval_required) {
+      chat.setPendingDraft?.(null, null, false);
+      Object.assign(answerCard, {
+        content: outcome.message,
+        route: outcome.route,
+        order_id: outcome.order_id,
+        ticket: outcome.ticket || undefined,
+        streaming: false,
+      });
+      notify(action === "confirm" ? "售后申请已确认提交" : "已取消售后申请");
+    }
+  } catch (error) {
+    if (!isActive(generation) || conversationId.value !== cid) return;
+    messages.value = messages.value.filter((item) => item.id !== answerId);
+    showError(error);
+    await chat.reloadCurrentConversation?.();
+    scheduleDraftPolling();
+  } finally {
+    if (answerController === controller) answerController = null;
+    if (isActive(generation)) {
+      busy.value = false;
+      scrollBottom();
+      void focusComposer();
     }
   }
 }
@@ -236,6 +372,7 @@ async function refreshTicket(message: Message) {
 }
 function resetChat() {
   ++conversationGeneration;
+  stopDraftPolling();
   answerController?.abort();
   answerController = null;
   chat.newConversation();
@@ -243,17 +380,21 @@ function resetChat() {
   transferring.value = false;
   cachedScrollTop = 0;
   cachedScrollHeight = 0;
+  void focusComposer();
 }
 
 async function selectConversation(id: string) {
   ++conversationGeneration;
+  stopDraftPolling();
   showTransfer.value = false;
   cachedScrollTop = 0;
   cachedScrollHeight = 0;
   try {
     await chat.selectConversation(id);
+    scheduleDraftPolling();
     cachedScrollTop = 0;
     scrollBottom();
+    void focusComposer();
   } catch (error) {
     showError(error);
   }
@@ -423,15 +564,106 @@ const transferOrderOptions = computed(() => [
             </NCard>
           </div>
         </div>
+
+        <div v-if="pendingDraft && draftStatus" class="message assistant">
+          <div class="message-avatar"><Icon name="clipboard" :size="17" /></div>
+          <div class="message-body">
+            <small class="message-name">售后申请确认</small>
+            <NCard size="small" class="answer-card draft-confirm-card">
+              <template #header>
+                <div class="answer-card-heading">
+                  <span><Icon name="clipboard" :size="16" />待确认售后工单草稿</span>
+                  <small>{{
+                    draftStatus === "PENDING"
+                      ? "请核对后确认或取消"
+                      : draftStatus === "RECOVERY_REQUIRED"
+                        ? "需状态核对"
+                        : "正在处理中…"
+                  }}</small>
+                </div>
+              </template>
+
+              <div class="draft-order-lock">
+                <span>关联订单：<strong>{{ pendingDraft.order_no }}</strong></span>
+                <small class="lock-tag"><Icon name="shield" :size="13" />后端已锁定归属</small>
+              </div>
+
+              <div v-if="draftStatus === 'PENDING'" class="draft-editor">
+                <label class="draft-label">售后问题描述（可微调）</label>
+                <NInput
+                  v-model:value="draftQuestion"
+                  type="textarea"
+                  :maxlength="2000"
+                  show-count
+                  :disabled="busy"
+                  :autosize="{ minRows: 3, maxRows: 6 }"
+                  placeholder="请核对或补充售后问题描述"
+                  :input-props="{ 'aria-label': '售后问题描述草稿' }"
+                />
+                <div class="draft-actions">
+                  <NButton
+                    data-testid="cancel-draft-btn"
+                    :disabled="busy"
+                    @click="submitDraftDecision('cancel')"
+                  >取消申请</NButton>
+                  <NButton
+                    type="primary"
+                    data-testid="confirm-draft-btn"
+                    :loading="busy"
+                    :disabled="busy || !draftQuestion.trim()"
+                    @click="submitDraftDecision('confirm')"
+                  >确认提交</NButton>
+                </div>
+              </div>
+
+              <div
+                v-else-if="draftStatus === 'CONFIRMING' || draftStatus === 'CANCELLING'"
+                class="draft-processing"
+              >
+                <p>{{ draftQuestion }}</p>
+                <div class="draft-actions">
+                  <small>正在处理该售后草稿，系统将自动同步最新状态…</small>
+                  <NButton size="small" :disabled="busy" @click="refreshDraftStatus">
+                    <template #icon><Icon name="refresh" :size="14" /></template>刷新状态
+                  </NButton>
+                </div>
+              </div>
+
+              <div v-else class="draft-recovery">
+                <p class="stream-error" role="alert">
+                  当前售后草稿断点需恢复核对，请先刷新会话状态；若无需提交可安全取消。
+                </p>
+                <div class="draft-actions">
+                  <NButton size="small" :disabled="busy" @click="refreshDraftStatus">
+                    <template #icon><Icon name="refresh" :size="14" /></template>刷新状态
+                  </NButton>
+                  <NButton
+                    v-if="canCancelDraft"
+                    size="small"
+                    type="warning"
+                    data-testid="safe-cancel-draft-btn"
+                    :disabled="busy"
+                    @click="submitDraftDecision('cancel')"
+                  >安全取消申请</NButton>
+                </div>
+              </div>
+            </NCard>
+          </div>
+        </div>
       </div>
       <NForm class="chat-composer" @submit.prevent="send()">
         <NInput
+          ref="composerInput"
           v-model:value="input"
           type="textarea"
-          placeholder="输入订单问题，Enter 发送，Shift + Enter 换行…"
+          :placeholder="
+            draftStatus !== null
+              ? '请先确认或取消上方的售后申请草稿…'
+              : '输入订单问题，Enter 发送，Shift + Enter 换行…'
+          "
           :maxlength="2000"
           :autosize="{ minRows: 2, maxRows: 5 }"
-          :disabled="busy || restoring"
+          :disabled="busy || restoring || draftStatus !== null"
           :input-props="{ 'aria-label': '输入你的问题' }"
           @keydown.enter.exact.prevent="send()"
         />
@@ -444,7 +676,7 @@ const transferOrderOptions = computed(() => [
           ><NButton
             type="primary"
             :loading="busy"
-            :disabled="busy || restoring || !input.trim()"
+            :disabled="busy || restoring || draftStatus !== null || !input.trim()"
             attr-type="submit"
             ><template #icon><Icon name="send" :size="16" /></template
             >发送</NButton
@@ -705,5 +937,48 @@ const transferOrderOptions = computed(() => [
 }
 .transfer-hint {
   margin-bottom: 20px;
+}
+.draft-confirm-card {
+  border-color: #c8d6f5;
+  background: #fbfcff;
+}
+.draft-order-lock {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: #f1f5fd;
+  color: #36496b;
+  font-size: 0.86rem;
+}
+.lock-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #596fbb;
+  font-size: 0.76rem;
+}
+.draft-label {
+  display: block;
+  margin-bottom: 6px;
+  color: #4e607b;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+.draft-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 12px;
+}
+.draft-processing p {
+  margin: 0;
+  color: #4e607b;
+  font-size: 0.88rem;
+  white-space: pre-wrap;
 }
 </style>

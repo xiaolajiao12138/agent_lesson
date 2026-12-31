@@ -31,12 +31,35 @@ export type TransferInput = ApiSchemas['agentticketsInput'];
 export interface TicketQuery { ticket_id?: string; status?: string }
 export type ReviewInput = ApiSchemas['approveInput'];
 
-// ---- 智能客服会话（派生自后端 AgentInput / ConversationSummary / SavedChatMessage） ----
+// ---- 智能客服会话（派生自后端 AgentInput / ConversationSummary / SavedChatMessage / PendingTicketDraft） ----
 export type ChatInput = ApiSchemas['AgentInput'];
-export interface ChatAnswer { route: 'answer' | 'transfer'; message: string; order_id?: string | null; conversation_id?: string | null; title?: string | null }
+export type AgentResumeInput = ApiSchemas['AgentResumeInput'];
+export type PendingTicketDraft = ApiSchemas['PendingTicketDraft'];
+export type DraftStatus = NonNullable<ApiSchemas['ConversationDetail']['draft_status']>;
+export interface ChatAnswer {
+  approval_required?: false;
+  route: 'answer' | 'transfer';
+  message: string;
+  order_id?: string | null;
+  conversation_id?: string | null;
+  title?: string | null;
+  ticket?: Ticket | null;
+}
+export interface ChatApprovalOutcome {
+  approval_required: true;
+  conversation_id?: string | null;
+  title?: string | null;
+  draft: PendingTicketDraft;
+}
+export type ChatStreamOutcome = ChatAnswer | ChatApprovalOutcome;
 export type ConversationSummary = ApiSchemas['ConversationSummary'];
 export type SavedChatMessage = Omit<ApiSchemas['SavedChatMessage'], 'content'> & {
-  content: { answer?: Pick<ChatAnswer, 'route' | 'order_id'>; error?: string; [key: string]: unknown };
+  content: {
+    answer?: Pick<ChatAnswer, 'route' | 'order_id'>;
+    ticket?: Ticket;
+    error?: string;
+    [key: string]: unknown;
+  };
 };
 export type ConversationDetail = Omit<ApiSchemas['ConversationDetail'], 'messages'> & {
   messages: SavedChatMessage[];

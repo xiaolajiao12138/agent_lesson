@@ -8,7 +8,7 @@ import OrdersView from '../src/views/OrdersView.vue';
 import ApprovalsView from '../src/views/ApprovalsView.vue';
 import ChatView from '../src/views/ChatView.vue';
 
-const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), tickets: vi.fn(), ticket: vi.fn(), answerStream: vi.fn(), conversations: vi.fn(), conversation: vi.fn() }));
+const backend = vi.hoisted(() => ({ orders: vi.fn(), order: vi.fn(), tickets: vi.fn(), ticket: vi.fn(), answerStream: vi.fn(), resumeStream: vi.fn(), conversations: vi.fn(), conversation: vi.fn() }));
 vi.mock('../src/api', () => ({ api: backend }));
 vi.mock('../src/stores/auth', () => ({ auth: { user: { id: 'admin-1', name: '测试管理员', role: 'admin' } }, logout: vi.fn(), logoutWithServer: vi.fn() }));
 vi.mock('../src/stores/notice', () => ({ notify: vi.fn(), showError: vi.fn() }));
@@ -95,5 +95,80 @@ describe('迁移后的页面操作', () => {
     expect(toggle.attributes('aria-expanded')).toBe('true');
     await wrapper.get('nav a[href="/chat"]').trigger('click'); await flushPromises();
     expect(toggle.attributes('aria-expanded')).toBe('false');
+  });
+
+  it('售后草稿暂停时展示只读订单号、禁用普通输入，微调描述确认后渲染工单卡片', async () => {
+    const draft = { draft_id: 'draft-100', order_id: 'order-1', order_no: 'ORDER-001', question: '初始售后原因草稿' };
+    const createdTicket = { ...ticket, code: 'TKT-HITL-001', order_id: 'order-1', question: '用户修改后的售后原因' };
+    backend.answerStream.mockResolvedValueOnce({
+      approval_required: true,
+      conversation_id: 'conv-hitl-1',
+      title: '申请售后',
+      draft,
+    });
+    backend.resumeStream.mockResolvedValueOnce({
+      route: 'answer',
+      order_id: 'order-1',
+      conversation_id: 'conv-hitl-1',
+      title: '申请售后',
+      message: '已为你提交订单 ORDER-001 的售后申请（工单编号：TKT-HITL-001）。',
+      ticket: createdTicket,
+    });
+
+    const wrapper = mount(ChatView); wrappers.push(wrapper); await flushPromises();
+    await wrapper.get('textarea[aria-label="输入你的问题"]').setValue('帮我为这笔订单申请售后');
+    await wrapper.get('form.chat-composer').trigger('submit'); await flushPromises();
+
+    // 展示只读订单号与待确认草稿编辑框，且底部聊天输入框被禁用
+    expect(wrapper.text()).toContain('ORDER-001');
+    expect((wrapper.get('textarea[aria-label="输入你的问题"]').element as HTMLTextAreaElement).disabled).toBe(true);
+
+    const draftInput = wrapper.get('textarea[aria-label="售后问题描述草稿"]');
+    expect((draftInput.element as HTMLTextAreaElement).value).toBe('初始售后原因草稿');
+    await draftInput.setValue('用户修改后的售后原因');
+    await wrapper.get('button[data-testid="confirm-draft-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(backend.resumeStream).toHaveBeenCalledExactlyOnceWith(
+      {
+        conversation_id: 'conv-hitl-1',
+        draft_id: 'draft-100',
+        action: 'confirm',
+        question: '用户修改后的售后原因',
+      },
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    expect(wrapper.text()).toContain('TKT-HITL-001');
+    expect((wrapper.get('textarea[aria-label="输入你的问题"]').element as HTMLTextAreaElement).disabled).toBe(false);
+  });
+
+  it('发送完消息收到回答后输入框自动恢复焦点，无需鼠标重新点击即可继续输入', async () => {
+    let finishStream!: (value: unknown) => void;
+    backend.answerStream.mockImplementationOnce(
+      () => new Promise(resolve => { finishStream = resolve; }),
+    );
+    const wrapper = mount(ChatView, { attachTo: document.body });
+    wrappers.push(wrapper);
+    await flushPromises();
+    const textarea = wrapper.get('textarea[aria-label="输入你的问题"]').element as HTMLTextAreaElement;
+    textarea.focus();
+    expect(document.activeElement).toBe(textarea);
+
+    await wrapper.get('textarea[aria-label="输入你的问题"]').setValue('订单什么时候发货');
+    await wrapper.get('form.chat-composer').trigger('submit');
+    await flushPromises();
+
+    // 流式生成期间输入框被设为 disabled，焦点离开输入框（模拟真实浏览器禁用时失焦）
+    expect(textarea.disabled).toBe(true);
+    (wrapper.get('button').element as HTMLElement).focus();
+    expect(document.activeElement).not.toBe(textarea);
+
+    // 流式回答完成、解除 disabled 后，应自动调用 focus() 将光标还给输入框
+    finishStream({ route: 'answer', message: '订单预计今日发出', order_id: null });
+    await flushPromises();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(textarea.disabled).toBe(false);
+    expect(document.activeElement).toBe(textarea);
   });
 });

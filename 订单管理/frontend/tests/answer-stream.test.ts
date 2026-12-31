@@ -58,4 +58,27 @@ describe('客服流式响应', () => {
     const controller = new AbortController(); controller.abort();
     await expect(consumeAnswerStream(streamOf(''), () => {}, controller.signal)).rejects.toThrow('请求已取消');
   });
+
+  it('收到人工确认暂停事件 approval_required 时正常返回待确认草稿且不报断流', async () => {
+    const received: AnswerStreamEvent[] = [];
+    const draft = { draft_id: 'draft-01', order_id: 'mine', order_no: 'NO-001', question: '商品破损申请售后' };
+    const result = await consumeAnswerStream(
+      streamOf(
+        event('conversation', { id: 'chat-hitl', title: '申请售后' }) +
+        event('status', { message: '正在核实订单并生成售后草稿' }) +
+        event('approval_required', { conversation_id: 'chat-hitl', title: '申请售后', draft }),
+      ),
+      value => received.push(value),
+    );
+    expect(result).toEqual({
+      approval_required: true,
+      conversation_id: 'chat-hitl',
+      title: '申请售后',
+      draft,
+    });
+    expect(received).toEqual([
+      { type: 'conversation', id: 'chat-hitl', title: '申请售后' },
+      { type: 'status', message: '正在核实订单并生成售后草稿' },
+    ]);
+  });
 });

@@ -4,6 +4,26 @@
  */
 
 export interface paths {
+    "/api/agent/answer/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Agentanswer Resume
+         * @description 人工确认或取消售后工单草稿的断点恢复流式接口（SSE）。
+         */
+        post: operations["agentanswer_resume_api_agent_answer_resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/agent/answer/stream": {
         parameters: {
             query?: never;
@@ -76,15 +96,7 @@ export interface paths {
         };
         /**
          * Conversation Detail
-         * @description 查询单个会话的完整消息记录（含系统消息、工具调用与最终回答，便于前端恢复和问题排查）。
-         *
-         *     【作用是什么】
-         *     - 用户点击历史会话或刷新页面时，按 `conversation_id` 拉取会话元信息与按时间顺序排列的全部消息。
-         *
-         *     【类似的方法 / 替代方案】
-         *     - 可用 SQLAlchemy ORM 关系属性（`relationship` + `selectinload`）一次预加载会话与消息；
-         *       这里显式分成 `owned_conversation`（校验归属）+ `saved_messages`（按序查消息）两步，
-         *       数据流向透明，新手更容易看懂权限校验和 SQL 查询各自发生在哪一行。
+         * @description 查询单个会话的完整消息记录与待确认售后草稿状态（支持跨刷新恢复确认卡片）。
          */
         get: operations["conversation_detail_api_agent_conversations__conversation_id__get"];
         put?: never;
@@ -534,6 +546,23 @@ export interface components {
             /** Message */
             message: string;
         };
+        /**
+         * AgentResumeInput
+         * @description 人工确认或取消售后工单草稿的回复请求入参（不接受前端传order_id）
+         */
+        AgentResumeInput: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "confirm" | "cancel";
+            /** Conversation Id */
+            conversation_id: string;
+            /** Draft Id */
+            draft_id: string;
+            /** Question */
+            question?: string | null;
+        };
         /** ApiResponse[ConversationDetail] */
         ApiResponse_ConversationDetail_: {
             /**
@@ -784,14 +813,22 @@ export interface components {
          */
         ConversationDetail: {
             /**
+             * Can Cancel
+             * @default false
+             */
+            can_cancel: boolean;
+            /**
              * Created At
              * Format: date-time
              */
             created_at: string;
+            /** Draft Status */
+            draft_status?: ("PENDING" | "CONFIRMING" | "CANCELLING" | "RECOVERY_REQUIRED") | null;
             /** Id */
             id: string;
             /** Messages */
             messages: components["schemas"]["SavedChatMessage"][];
+            pending_draft?: components["schemas"]["PendingTicketDraft"] | null;
             /** Title */
             title: string;
             /**
@@ -1050,6 +1087,20 @@ export interface components {
             status: string;
         };
         /**
+         * PendingTicketDraft
+         * @description 返回给前端与回复确认卡片的售后工单草稿（不暴漏内部锁与幂等键）
+         */
+        PendingTicketDraft: {
+            /** Draft Id */
+            draft_id: string;
+            /** Order Id */
+            order_id: string;
+            /** Order No */
+            order_no: string;
+            /** Question */
+            question: string;
+        };
+        /**
          * RefreshInput
          * @description 使用刷新令牌换取新双令牌的请求入参模型。
          *
@@ -1244,6 +1295,41 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    agentanswer_resume_api_agent_answer_resume_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentResumeInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     agentanswer_stream_api_agent_answer_stream_post: {
         parameters: {
             query?: never;

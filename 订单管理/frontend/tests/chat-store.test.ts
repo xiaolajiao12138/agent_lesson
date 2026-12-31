@@ -101,4 +101,43 @@ describe('Pinia 当前对话', () => {
     expect(store.conversationId).toBeNull();
     expect(store.conversations).toEqual([]);
   });
+
+  it('从会话详情恢复待确认售后草稿与已完成消息中的工单卡片，新建对话时清空本地草稿态', () => {
+    const store = useChatStore();
+    const ticket = {
+      id: 't-1', code: 'TKT-001', order_id: 'mine', customer_id: 'alice', customer_name: '甲',
+      question: '退换货', status: 'pending_review' as const, version: 1,
+      created_at: summary.created_at, events: [],
+    };
+    const draft = { draft_id: 'd-1', order_id: 'mine', order_no: 'NO-001', question: '商品破损申请售后' };
+    store.restore({
+      ...detail,
+      messages: [
+        ...detail.messages,
+        {
+          id: 6, role: 'assistant', message: '已提交售后申请',
+          content: { answer: { route: 'answer', order_id: 'mine' }, ticket },
+          status: 'complete', created_at: summary.created_at,
+        },
+        {
+          id: 7, role: 'user', message: '帮我再给这笔订单申请售后',
+          content: { role: 'user', content: '帮我再给这笔订单申请售后' },
+          status: 'pending', created_at: summary.created_at,
+        },
+      ],
+      pending_draft: draft,
+      draft_status: 'PENDING',
+      can_cancel: false,
+    });
+    expect(store.pendingDraft).toEqual(draft);
+    expect(store.draftStatus).toBe('PENDING');
+    expect(store.draftQuestion).toBe('商品破损申请售后');
+    expect(store.messages.find(m => m.id === '6')?.ticket?.code).toBe('TKT-001');
+    expect(store.messages.at(-1)).toMatchObject({ role: 'user', content: '帮我再给这笔订单申请售后' });
+
+    store.newConversation();
+    expect(store.pendingDraft).toBeNull();
+    expect(store.draftStatus).toBeNull();
+    expect(store.draftQuestion).toBe('');
+  });
 });
