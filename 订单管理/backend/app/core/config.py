@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import dotenv_values
+from sqlalchemy.engine import make_url
 
 # 基于当前文件绝对路径向上回溯定位目录（config.py → core → app → backend）：
 # 【作用是什么】计算 `backend/` 与项目根目录的稳定绝对路径。
@@ -96,6 +97,7 @@ class Settings:
     access_token_ttl_seconds: int = 900
     # Refresh_Token有效期：默认七天用于无感续期
     refresh_token_ttl_seconds: int = 7 * 24 * 3600
+    checkpoint_db_path: str = ""
 
     @property
     def model_configured(self) -> bool:
@@ -113,6 +115,30 @@ class Settings:
         仅在真正调用 AI 能力时再做提示或降级。
         """
         return bool(self.openai_api_key and self.openai_model)
+
+    @property
+    def resolved_checkpoint_path(self) -> str:
+        if self.checkpoint_db_path.strip():
+            raw = self.checkpoint_db_path.strip()
+            if raw == ":memory:":
+                return raw
+            path = Path(raw)
+            if not path.is_absolute():
+                path = BACKEND_DIR / path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return str(path)
+        url = make_url(self.database_url)
+        if url.get_backend_name() == "sqlite":
+            if not url.database or url.database == ":memory:":
+                return ":memory:"
+            db_path = Path(url.database)
+            if not db_path.is_absolute():
+                db_path = BACKEND_DIR / db_path
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            return str(db_path.with_name(f"{db_path.stem}.checkpoints.sqlite"))
+        fallback = BACKEND_DIR / "data/agent_checkpoints.sqlite"
+        fallback.parent.mkdir(parents=True, exist_ok=True)
+        return str(fallback)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -170,4 +196,5 @@ class Settings:
                     "ORDER_REFRESH_TOKEN_TTL_SECONDS", str(defaults.refresh_token_ttl_seconds)
                 )
             ),
+            checkpoint_db_path=values.get("ORDER_CHECKPOINT_DB_PATH", defaults.checkpoint_db_path),
         )
